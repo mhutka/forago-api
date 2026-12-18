@@ -5,8 +5,10 @@ Main application file with routes and configuration.
 
 import logging
 import logging.handlers
+import hashlib
+import secrets
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -58,6 +60,9 @@ from queries import (
     get_find_group_members,
     dissolve_find_group,
     soft_delete_find_image,
+    create_find_share,
+    revoke_find_shares,
+    resolve_find_share,
 )
 
 # ============ LOGGING SETUP ============
@@ -197,6 +202,19 @@ class GroupMemberRecord(PublicFindRecord):
     """Find inside a group; location and capturedAt are set only for the owner."""
     location: Optional[LatLng] = None
     capturedAt: Optional[datetime] = None
+
+
+class CreateFindShareRequest(BaseModel):
+    scope: Literal["find", "group"]
+
+
+class ResolveFindShareRequest(BaseModel):
+    token: str
+
+
+class FindShareResponse(BaseModel):
+    token: str
+
 
 class AuthMeResponse(BaseModel):
     userId: str
@@ -923,6 +941,56 @@ async def post_category_item(
         raise HTTPException(status_code=500, detail=f"Failed to create category item: {str(e)}")
 
 # ---------- FINDS ENDPOINTS ----------
+
+@app.post("/api/shares/resolve", response_model=List[PrivateFindRecord])
+async def resolve_shared_finds(
+    request: ResolveFindShareRequest,
+    response: Response,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    if settings.data_source_mode != "db":
+        raise HTTPException(status_code=503, detail="Sharing requires database mode")
+    if not request.token or len(request.token) > 256:
+        raise HTTPException(status_code=404, detail="Share not found")
+    token_hash = hashlib.sha256(request.token.encode("utf-8")).hexdigest()
+    records = await resolve_find_share(token_hash, current_user.user_id)
+    if records is None:
+        raise HTTPException(status_code=404, detail="Share not found")
+    return records
+
+
+@app.post("/api/finds/{find_id}/shares", response_model=FindShareResponse, status_code=201)
+async def create_shared_find(
+    find_id: str,
+    request: CreateFindShareRequest,
+    response: Response,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    _validate_uuid_path(find_id)
+    if settings.data_source_mode != "db":
+        raise HTTPException(status_code=503, detail="Sharing requires database mode")
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+    if not await create_find_share(find_id, current_user.user_id, request.scope, token_hash):
+        raise HTTPException(status_code=404, detail="Find or group not found")
+    return FindShareResponse(token=token)
+
+
+@app.delete("/api/finds/{find_id}/shares", status_code=204)
+async def revoke_shared_finds(
+    find_id: str,
+    scope: Literal["find", "group"],
+    current_user: AuthUser = Depends(get_current_user),
+):
+    _validate_uuid_path(find_id)
+    if settings.data_source_mode != "db":
+        raise HTTPException(status_code=503, detail="Sharing requires database mode")
+    if not await revoke_find_shares(find_id, current_user.user_id, scope):
+        raise HTTPException(status_code=404, detail="Find or group not found")
+    return Response(status_code=204)
+
 
 @app.get("/api/finds/public", response_model=List[PublicFindRecord])
 async def get_public_finds(

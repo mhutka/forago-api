@@ -70,6 +70,79 @@ def test_private_endpoint_requires_authentication():
     assert response.status_code == 401
 
 
+def test_share_endpoints_require_authentication():
+    find_id = "00000000-0000-0000-0000-000000000001"
+    assert client.post("/api/shares/resolve", json={"token": "secret"}).status_code == 401
+    assert client.post(f"/api/finds/{find_id}/shares", json={"scope": "find"}).status_code == 401
+    assert client.delete(f"/api/finds/{find_id}/shares?scope=group").status_code == 401
+
+
+def test_share_creation_stores_hash_and_revoke_is_owner_scoped(monkeypatch):
+    import hashlib
+
+    find_id = "00000000-0000-0000-0000-000000000001"
+    user_id = "00000000-0000-0000-0000-000000000002"
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    create = AsyncMock(return_value=True)
+    revoke = AsyncMock(return_value=True)
+    monkeypatch.setattr(main, "create_find_share", create)
+    monkeypatch.setattr(main, "revoke_find_shares", revoke)
+
+    response = client.post(
+        f"/api/finds/{find_id}/shares", json={"scope": "group"}, headers=auth_headers(user_id)
+    )
+    assert response.status_code == 201
+    token = response.json()["token"]
+    create.assert_awaited_once_with(find_id, user_id, "group", hashlib.sha256(token.encode()).hexdigest())
+    assert response.headers["cache-control"] == "no-store"
+
+    response = client.delete(
+        f"/api/finds/{find_id}/shares?scope=group", headers=auth_headers(user_id)
+    )
+    assert response.status_code == 204
+    revoke.assert_awaited_once_with(find_id, user_id, "group")
+
+
+def test_resolve_share_returns_all_exact_locations_or_404(monkeypatch):
+    import hashlib
+
+    owner = "00000000-0000-0000-0000-000000000001"
+    viewer = "00000000-0000-0000-0000-000000000002"
+    records = [
+        {
+            "id": f"00000000-0000-0000-0000-00000000000{i}",
+            "userId": owner, "date": "2026-01-01T00:00:00Z",
+            "categoryPaths": [], "description": "", "clusterHash": "1_1",
+            "location": {"latitude": 48 + i, "longitude": 17},
+        }
+        for i in (3, 4)
+    ]
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    resolve = AsyncMock(return_value=records)
+    monkeypatch.setattr(main, "resolve_find_share", resolve)
+    response = client.post("/api/shares/resolve", json={"token": "secret"}, headers=auth_headers(viewer))
+    assert response.status_code == 200
+    assert [r["location"]["latitude"] for r in response.json()] == [51, 52]
+    resolve.assert_awaited_once_with(hashlib.sha256(b"secret").hexdigest(), viewer)
+    assert response.headers["cache-control"] == "no-store"
+
+    resolve.return_value = None
+    assert client.post("/api/shares/resolve", json={"token": "revoked"}, headers=auth_headers(viewer)).status_code == 404
+
+
+def test_non_owner_cannot_create_or_revoke_share(monkeypatch):
+    find_id = "00000000-0000-0000-0000-000000000001"
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    monkeypatch.setattr(main, "create_find_share", AsyncMock(return_value=False))
+    monkeypatch.setattr(main, "revoke_find_shares", AsyncMock(return_value=False))
+    assert client.post(
+        f"/api/finds/{find_id}/shares", json={"scope": "find"}, headers=auth_headers()
+    ).status_code == 404
+    assert client.delete(
+        f"/api/finds/{find_id}/shares?scope=find", headers=auth_headers()
+    ).status_code == 404
+
+
 def test_comment_report_flag_defaults_to_false():
     request = main.CreateCommentRequest(text="Useful note")
     assert request.isMisidentificationReport is False

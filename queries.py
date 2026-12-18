@@ -1034,6 +1034,95 @@ async def get_find_group_members(
         await release_db_connection(conn)
 
 
+async def create_find_share(find_id: str, user_id: str, scope: str, token_hash: str) -> bool:
+    conn = await get_db_connection()
+    try:
+        share_id = await conn.fetchval(
+            """
+            INSERT INTO find_shares (owner_user_id, find_id, group_id, token_hash)
+            SELECT user_id,
+                   CASE WHEN $3 = 'find' THEN id ELSE NULL END,
+                   CASE WHEN $3 = 'group' THEN group_id ELSE NULL END,
+                   $4
+            FROM finds
+            WHERE id = $1::uuid AND user_id = $2::uuid AND deleted = FALSE
+              AND ($3 = 'find' OR group_id IS NOT NULL)
+            RETURNING id
+            """,
+            find_id, user_id, scope, token_hash,
+        )
+        return share_id is not None
+    finally:
+        await release_db_connection(conn)
+
+
+async def revoke_find_shares(find_id: str, user_id: str, scope: str) -> bool:
+    conn = await get_db_connection()
+    try:
+        anchor = await conn.fetchrow(
+            "SELECT id, group_id FROM finds "
+            "WHERE id = $1::uuid AND user_id = $2::uuid AND deleted = FALSE",
+            find_id, user_id,
+        )
+        if anchor is None or (scope == "group" and anchor["group_id"] is None):
+            return False
+        if scope == "group":
+            await conn.execute(
+                "DELETE FROM find_shares WHERE owner_user_id = $1::uuid AND group_id = $2::uuid",
+                user_id, anchor["group_id"],
+            )
+        else:
+            await conn.execute(
+                "DELETE FROM find_shares WHERE owner_user_id = $1::uuid AND find_id = $2::uuid",
+                user_id, anchor["id"],
+            )
+        return True
+    finally:
+        await release_db_connection(conn)
+
+
+async def resolve_find_share(token_hash: str, viewer_user_id: str) -> Optional[List[dict]]:
+    conn = await get_db_connection()
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT f.id, f.user_id, f.date, f.title, f.description, f.cluster_hash,
+                   f.latitude, f.longitude, f.period, f.find_item_id, f.created_at,
+                   f.group_id, f.group_seq, f.captured_at
+            FROM find_shares s JOIN finds f
+              ON (s.find_id = f.id OR s.group_id = f.group_id)
+             AND s.owner_user_id = f.user_id
+            WHERE s.token_hash = $1 AND f.deleted = FALSE
+            ORDER BY f.group_seq ASC NULLS FIRST
+            """,
+            token_hash,
+        )
+        if not rows:
+            return None
+        find_ids = [row["id"] for row in rows]
+        group_counts = await _fetch_group_counts(conn, rows)
+        images, comments = await _fetch_images_and_comments(conn, find_ids)
+        likes = await _fetch_like_data(conn, find_ids, viewer_user_id)
+        tags = await _fetch_find_tag_item_ids(conn, find_ids)
+        categories = await _fetch_find_category_slugs(conn, find_ids)
+        nicknames = await _fetch_display_nicknames(conn, [row["user_id"] for row in rows])
+        item_ids = [str(row["find_item_id"]) for row in rows if row.get("find_item_id") is not None]
+        item_ids.extend(item for values in tags.values() for item in values)
+        titles = await _fetch_item_titles(conn, item_ids)
+        return [
+            _build_find_record(
+                row=row, fid=str(row["id"]), nicknames_by_user_id=nicknames,
+                images_by_id=images, comments_by_id=comments,
+                tag_item_ids_by_find_id=tags, category_slugs_by_find_id=categories,
+                item_titles_by_id=titles, include_location=True,
+                like_data_by_find_id=likes, group_counts_by_group_id=group_counts,
+            )
+            for row in rows
+        ]
+    finally:
+        await release_db_connection(conn)
+
+
 async def dissolve_find_group(find_id: str, user_id: str) -> bool:
     """Turn the members of the find's group into solo finds and remove the group.
 

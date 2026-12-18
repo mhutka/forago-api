@@ -700,3 +700,41 @@ async def test_get_find_group_members_hides_unavailable_and_coordinates(monkeypa
         "allow_public": False,
     }
     assert await queries.get_find_group_members(rows[0]["id"], None) is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_share_returns_current_group_members_with_exact_locations(monkeypatch):
+    owner = "00000000-0000-0000-0000-000000000001"
+    group_id = "00000000-0000-0000-0000-0000000000aa"
+    rows = [
+        {
+            "id": f"00000000-0000-0000-0000-00000000010{i}",
+            "user_id": owner, "date": datetime(2026, 9, 28),
+            "title": "Group", "description": "", "cluster_hash": "181_70",
+            "latitude": 48 + i, "longitude": 19.0, "period": "SEP_2",
+            "find_item_id": None, "group_id": group_id, "group_seq": i,
+            "captured_at": None,
+        }
+        for i in (1, 2, 3)
+    ]
+    conn = AsyncMock()
+    conn.fetch.return_value = rows
+    monkeypatch.setattr(queries, "get_db_connection", AsyncMock(return_value=conn))
+    monkeypatch.setattr(queries, "release_db_connection", AsyncMock())
+    monkeypatch.setattr(queries, "_fetch_group_counts", AsyncMock(return_value={group_id: 3}))
+    monkeypatch.setattr(queries, "_fetch_images_and_comments", AsyncMock(return_value=({}, {})))
+    monkeypatch.setattr(queries, "_fetch_like_data", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_find_tag_item_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_find_category_slugs", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_display_nicknames", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_item_titles", AsyncMock(return_value={}))
+
+    members = await queries.resolve_find_share("hash", "viewer")
+    assert [member["location"]["latitude"] for member in members] == [49, 50, 51]
+    query = conn.fetch.await_args.args[0]
+    assert "s.group_id = f.group_id" in query
+    assert "f.deleted = FALSE" in query
+    assert conn.fetch.await_args.args[1] == "hash"
+
+    conn.fetch.return_value = []
+    assert await queries.resolve_find_share("revoked", "viewer") is None
