@@ -220,6 +220,69 @@ def test_delete_image_soft_deletes_and_purges_r2(monkeypatch):
     )
 
 
+def test_presign_rejects_adding_more_than_three_find_images(monkeypatch):
+    find_id = "00000000-0000-0000-0000-000000000001"
+    user_id = "00000000-0000-0000-0000-000000000002"
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    monkeypatch.setattr(
+        main,
+        "get_find_by_id",
+        AsyncMock(return_value={"images": [{}, {}]}),
+    )
+    create_plans = MagicMock()
+    monkeypatch.setattr(main, "generate_find_image_upload_plans", create_plans)
+
+    response = client.post(
+        f"/api/finds/{find_id}/images/presign",
+        headers=auth_headers(user_id),
+        json={"imageIds": ["image-3", "image-4"]},
+    )
+
+    assert response.status_code == 400
+    create_plans.assert_not_called()
+
+
+def test_attach_rejects_image_objects_over_ten_megabytes(monkeypatch):
+    find_id = "00000000-0000-0000-0000-000000000001"
+    user_id = "00000000-0000-0000-0000-000000000002"
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    monkeypatch.setattr(main, "is_r2_configured", lambda: True)
+    monkeypatch.setattr(
+        main,
+        "get_find_by_id",
+        AsyncMock(return_value={"images": []}),
+    )
+    monkeypatch.setattr(
+        main,
+        "get_find_image_object_sizes",
+        MagicMock(
+            return_value={
+                "thumbnail": 1024,
+                "full": main.MAX_FIND_IMAGE_SIZE_BYTES + 1,
+            }
+        ),
+    )
+    insert_images = AsyncMock()
+    monkeypatch.setattr(main, "insert_find_images", insert_images)
+
+    response = client.post(
+        f"/api/finds/{find_id}/images",
+        headers=auth_headers(user_id),
+        json={
+            "images": [
+                {
+                    "thumbnailUrl": "https://example.test/thumb.jpg",
+                    "fullUrl": "https://example.test/full.jpg",
+                    "storageRef": f"finds/{user_id}/{find_id}/image-1",
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 413
+    insert_images.assert_not_awaited()
+
+
 def test_public_records_accept_optional_auth_for_like_state(monkeypatch):
     user_id = "00000000-0000-0000-0000-000000000666"
     monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))

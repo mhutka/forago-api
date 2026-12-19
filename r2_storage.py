@@ -14,6 +14,7 @@ R2_BUCKET = os.getenv("R2_BUCKET", "").strip()
 R2_PUBLIC_BASE_URL = os.getenv("R2_PUBLIC_BASE_URL", "").strip().rstrip("/")
 R2_UPLOAD_EXPIRATION_SECONDS = int(os.getenv("R2_UPLOAD_EXPIRATION_SECONDS", "600"))
 R2_S3_ENDPOINT = os.getenv("R2_S3_ENDPOINT", "").strip()
+MAX_FIND_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
 
 
 def is_r2_configured() -> bool:
@@ -113,6 +114,43 @@ def delete_find_image_objects(
     storage_ref: str,
 ) -> None:
     """Delete the thumbnail and full-size objects for a known find image."""
+    thumbnail_key, full_key = _find_image_object_keys(
+        user_id=user_id,
+        find_id=find_id,
+        storage_ref=storage_ref,
+    )
+    client = get_r2_client()
+    client.delete_object(Bucket=R2_BUCKET, Key=thumbnail_key)
+    client.delete_object(Bucket=R2_BUCKET, Key=full_key)
+
+
+def get_find_image_object_sizes(
+    *,
+    user_id: str,
+    find_id: str,
+    storage_ref: str,
+) -> Dict[str, int]:
+    """Return stored thumbnail and full-image sizes for a known find image."""
+    thumbnail_key, full_key = _find_image_object_keys(
+        user_id=user_id,
+        find_id=find_id,
+        storage_ref=storage_ref,
+    )
+    client = get_r2_client()
+    thumbnail = client.head_object(Bucket=R2_BUCKET, Key=thumbnail_key)
+    full = client.head_object(Bucket=R2_BUCKET, Key=full_key)
+    return {
+        "thumbnail": int(thumbnail["ContentLength"]),
+        "full": int(full["ContentLength"]),
+    }
+
+
+def _find_image_object_keys(
+    *,
+    user_id: str,
+    find_id: str,
+    storage_ref: str,
+) -> tuple[str, str]:
     expected_prefix = f"finds/{user_id}/{find_id}/"
     if not storage_ref.startswith(expected_prefix):
         raise ValueError("Invalid storage reference for this find")
@@ -123,6 +161,4 @@ def delete_find_image_objects(
     ):
         raise ValueError("Invalid storage reference for this find")
 
-    client = get_r2_client()
-    client.delete_object(Bucket=R2_BUCKET, Key=f"{storage_ref}_thumb.jpg")
-    client.delete_object(Bucket=R2_BUCKET, Key=f"{storage_ref}_full.jpg")
+    return f"{storage_ref}_thumb.jpg", f"{storage_ref}_full.jpg"

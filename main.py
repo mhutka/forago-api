@@ -27,8 +27,10 @@ from auth import (
     validate_auth_configuration,
 )
 from r2_storage import (
+    MAX_FIND_IMAGE_SIZE_BYTES,
     delete_find_image_objects,
     generate_find_image_upload_plans,
+    get_find_image_object_sizes,
     is_r2_configured,
 )
 from version import __version__
@@ -55,6 +57,8 @@ from queries import (
     delete_find_comment,
     set_find_like,
     FindGroupError,
+    FindImageLimitError,
+    MAX_FIND_IMAGES,
     MAX_FIND_GROUP_SIZE,
     get_find_owner,
     get_find_group_members,
@@ -1597,7 +1601,7 @@ async def presign_find_images(
     if not request.imageIds:
         raise HTTPException(status_code=400, detail="At least one imageId is required")
 
-    if len(request.imageIds) > 10:
+    if len(request.imageIds) > MAX_FIND_IMAGES:
         raise HTTPException(status_code=400, detail="Too many images requested")
 
     try:
@@ -1607,6 +1611,12 @@ async def presign_find_images(
         existing = await get_find_by_id(find_id, current_user.user_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Find not found")
+
+        if (
+            len(existing.get("images") or []) + len(request.imageIds)
+            > MAX_FIND_IMAGES
+        ):
+            raise HTTPException(status_code=400, detail="Too many images for this find")
 
         if not is_r2_configured():
             raise HTTPException(status_code=503, detail="R2 storage is not configured")
@@ -1643,11 +1653,36 @@ async def attach_find_images(
         if existing is None:
             raise HTTPException(status_code=404, detail="Find not found")
 
+        if (
+            len(existing.get("images") or []) + len(request.images)
+            > MAX_FIND_IMAGES
+        ):
+            raise HTTPException(status_code=400, detail="Too many images for this find")
+
+        if not is_r2_configured():
+            raise HTTPException(status_code=503, detail="R2 storage is not configured")
+
+        for image in request.images:
+            if not image.storageRef:
+                raise HTTPException(status_code=400, detail="Image storage reference is required")
+            sizes = get_find_image_object_sizes(
+                user_id=current_user.user_id,
+                find_id=find_id,
+                storage_ref=image.storageRef,
+            )
+            if any(size > MAX_FIND_IMAGE_SIZE_BYTES for size in sizes.values()):
+                raise HTTPException(
+                    status_code=413,
+                    detail="Image files must be at most 10 MB",
+                )
+
         saved = await insert_find_images(
             find_id,
             [image.model_dump() for image in request.images],
         )
         return [RecordImageRef(**item) for item in saved]
+    except FindImageLimitError as e:
+        raise HTTPException(status_code=400, detail="Too many images for this find") from e
     except HTTPException:
         raise
     except Exception as e:

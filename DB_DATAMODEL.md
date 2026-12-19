@@ -60,6 +60,7 @@ Allow_public field notes:
 ### find_images
 Purpose:
 - Image references belonging to one find.
+- The API allows at most 3 active images per find; each stored image object is limited to 10 MiB.
 
 Columns:
 - id: UUID, PRIMARY KEY, default gen_random_uuid()

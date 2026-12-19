@@ -32,6 +32,11 @@ def _period_for_date(value: datetime) -> str:
 
 
 MAX_FIND_GROUP_SIZE = 200
+MAX_FIND_IMAGES = 3
+
+
+class FindImageLimitError(Exception):
+    """Raised when an image attachment would exceed the per-find limit."""
 
 _GROUP_COLUMNS = "group_id, group_seq, captured_at"
 # Public queries intentionally never select the exact coordinates.
@@ -1451,6 +1456,18 @@ async def insert_find_images(find_id: str, images: List[dict]) -> List[dict]:
     try:
         saved_images = []
         async with conn.transaction():
+            await conn.fetchrow(
+                "SELECT id FROM finds WHERE id = $1::uuid FOR UPDATE",
+                find_id,
+            )
+            current_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM find_images "
+                "WHERE find_id = $1::uuid AND deleted = FALSE",
+                find_id,
+            )
+            if current_count + len(images) > MAX_FIND_IMAGES:
+                raise FindImageLimitError()
+
             for image in images:
                 row = await conn.fetchrow(
                     """

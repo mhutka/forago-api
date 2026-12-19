@@ -314,6 +314,7 @@ async def test_insert_find_images_returns_database_ids(monkeypatch):
         )
     )
     conn.fetchrow.return_value = {"id": "image-1"}
+    conn.fetchval.return_value = 0
     monkeypatch.setattr(queries, "get_db_connection", AsyncMock(return_value=conn))
     released = AsyncMock()
     monkeypatch.setattr(queries, "release_db_connection", released)
@@ -329,6 +330,33 @@ async def test_insert_find_images_returns_database_ids(monkeypatch):
 
     assert saved == [{**images[0], "id": "image-1"}]
     assert "RETURNING id" in conn.fetchrow.await_args.args[0]
+    assert "FOR UPDATE" in conn.fetchrow.await_args_list[0].args[0]
+    assert "COUNT(*)" in conn.fetchval.await_args.args[0]
+    released.assert_awaited_once_with(conn)
+
+
+@pytest.mark.asyncio
+async def test_insert_find_images_rejects_exceeding_limit(monkeypatch):
+    conn = AsyncMock()
+    conn.transaction = MagicMock(
+        return_value=MagicMock(
+            __aenter__=AsyncMock(),
+            __aexit__=AsyncMock(return_value=False),
+        )
+    )
+    conn.fetchrow.return_value = {"id": "find-1"}
+    conn.fetchval.return_value = queries.MAX_FIND_IMAGES
+    monkeypatch.setattr(queries, "get_db_connection", AsyncMock(return_value=conn))
+    released = AsyncMock()
+    monkeypatch.setattr(queries, "release_db_connection", released)
+
+    with pytest.raises(queries.FindImageLimitError):
+        await insert_find_images(
+            "find-1",
+            [{"thumbnailUrl": "thumb", "fullUrl": "full"}],
+        )
+
+    conn.fetchrow.assert_awaited_once()
     released.assert_awaited_once_with(conn)
 
 
