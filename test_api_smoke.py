@@ -70,6 +70,91 @@ def test_private_endpoint_requires_authentication():
     assert response.status_code == 401
 
 
+def test_message_endpoints_require_authentication():
+    assert client.get("/api/messages/conversations").status_code == 401
+    assert client.get("/api/messages/unread-count").status_code == 401
+    assert client.post(
+        "/api/messages/conversations",
+        json={
+            "recipientUserId": "00000000-0000-0000-0000-000000000002",
+            "text": "Hi",
+        },
+    ).status_code == 401
+
+
+def test_admin_messaging_requires_server_verified_admin_role(monkeypatch):
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    monkeypatch.setattr(
+        main,
+        "get_user_active_variant",
+        AsyncMock(return_value={"id": "variant-id", "role": "member"}),
+    )
+    search = AsyncMock(return_value=[])
+    create = AsyncMock(return_value="conversation-id")
+    monkeypatch.setattr(main, "search_message_recipients", search)
+    monkeypatch.setattr(main, "create_message_conversation", create)
+    headers = auth_headers()
+
+    search_response = client.get(
+        "/api/messages/admin/recipients?q=person",
+        headers=headers,
+    )
+    create_response = client.post(
+        "/api/messages/admin/conversations",
+        headers=headers,
+        json={
+            "recipientUserId": "00000000-0000-0000-0000-000000000002",
+            "text": "Hello",
+        },
+    )
+
+    assert search_response.status_code == 403
+    assert create_response.status_code == 403
+    search.assert_not_awaited()
+    create.assert_not_awaited()
+
+
+def test_admin_can_start_admin_conversation_and_message_is_trimmed(monkeypatch):
+    user_id = "00000000-0000-0000-0000-000000000001"
+    recipient_id = "00000000-0000-0000-0000-000000000002"
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    monkeypatch.setattr(
+        main,
+        "get_user_active_variant",
+        AsyncMock(return_value={"id": "variant-id", "role": "admin"}),
+    )
+    create = AsyncMock(return_value="00000000-0000-0000-0000-000000000003")
+    monkeypatch.setattr(main, "create_message_conversation", create)
+
+    response = client.post(
+        "/api/messages/admin/conversations",
+        headers=auth_headers(user_id),
+        json={"recipientUserId": recipient_id, "text": "  Hello there  "},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["conversationId"] == "00000000-0000-0000-0000-000000000003"
+    create.assert_awaited_once_with(
+        user_id=user_id,
+        recipient_user_id=recipient_id,
+        app_variant_id="variant-id",
+        text="Hello there",
+        conversation_type="admin",
+    )
+
+
+def test_message_text_cannot_exceed_limit():
+    response = client.post(
+        "/api/messages/conversations",
+        headers=auth_headers(),
+        json={
+            "recipientUserId": "00000000-0000-0000-0000-000000000002",
+            "text": "x" * (main.MAX_MESSAGE_LENGTH + 1),
+        },
+    )
+    assert response.status_code == 422
+
+
 def test_share_endpoints_require_authentication():
     find_id = "00000000-0000-0000-0000-000000000001"
     assert client.post("/api/shares/resolve", json={"token": "secret"}).status_code == 401

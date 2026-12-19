@@ -33,10 +33,21 @@ def _period_for_date(value: datetime) -> str:
 
 MAX_FIND_GROUP_SIZE = 200
 MAX_FIND_IMAGES = 3
+MAX_MESSAGE_LENGTH = 2000
+MAX_MESSAGES_PER_MINUTE = 20
 
 
 class FindImageLimitError(Exception):
     """Raised when an image attachment would exceed the per-find limit."""
+
+
+class MessageError(Exception):
+    """Raised when a messaging operation violates an access or rate limit."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
 
 _GROUP_COLUMNS = "group_id, group_seq, captured_at"
 # Public queries intentionally never select the exact coordinates.
@@ -1301,6 +1312,673 @@ async def set_find_like(
         await release_db_connection(conn)
 
 
+async def search_message_recipients(
+    *,
+    user_id: str,
+    app_variant_id: str,
+    search_query: str,
+    admin_search: bool = False,
+) -> List[dict]:
+    """Search active users who are eligible message recipients."""
+    normalized = search_query.strip()
+    if len(normalized) < 2:
+        return []
+
+    escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+    conn = await get_db_connection()
+    try:
+        if admin_search:
+            rows = await conn.fetch(
+                """
+                SELECT p.id, p.display_nickname
+                FROM profiles p
+                JOIN user_variant_memberships m ON m.user_id = p.id
+                WHERE m.app_variant_id = $1::uuid
+                  AND m.is_active = TRUE
+                  AND p.id <> $2::uuid
+                  AND p.display_nickname ILIKE $3
+                ORDER BY p.display_nickname
+                LIMIT 20
+                """,
+                app_variant_id,
+                user_id,
+                pattern,
+            )
+        else:
+            rows = await conn.fetch(
+                """
+                SELECT p.id, p.display_nickname
+                FROM profiles p
+                JOIN user_variant_memberships m ON m.user_id = p.id
+                WHERE m.app_variant_id = $1::uuid
+                  AND m.is_active = TRUE
+                  AND p.id <> $2::uuid
+                  AND p.display_nickname ILIKE $3
+                  AND EXISTS (
+                      SELECT 1 FROM finds f
+                      WHERE f.user_id = p.id
+                        AND f.allow_public = TRUE
+                        AND f.deleted = FALSE
+                  )
+                ORDER BY p.display_nickname
+                LIMIT 20
+                """,
+                app_variant_id,
+                user_id,
+                pattern,
+            )
+        return [
+            {"userId": str(row["id"]), "displayNickname": row["display_nickname"]}
+            for row in rows
+        ]
+    finally:
+        await release_db_connection(conn)
+
+
+async def create_message_conversation(
+    *,
+    user_id: str,
+    recipient_user_id: str,
+    app_variant_id: str,
+    text: str,
+    conversation_type: str = "direct",
+) -> str:
+    """Create or reuse a direct/admin conversation and send its first message."""
+    if user_id == recipient_user_id:
+        raise MessageError("message_self")
+
+    participant_low_id, participant_high_id = sorted(
+        (user_id, recipient_user_id)
+    )
+    admin_sender_id = user_id if conversation_type == "admin" else None
+
+    conn = await get_db_connection()
+    try:
+        async with conn.transaction():
+            active_members = await conn.fetchval(
+                """
+                SELECT COUNT(DISTINCT user_id)
+                FROM user_variant_memberships
+                WHERE app_variant_id = $1::uuid
+                  AND is_active = TRUE
+                  AND user_id = ANY($2::uuid[])
+                """,
+                app_variant_id,
+                [user_id, recipient_user_id],
+            )
+            if active_members != 2:
+                raise MessageError("message_recipient_unavailable")
+
+            if conversation_type == "admin":
+                is_admin = await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM user_variant_memberships
+                        WHERE user_id = $1::uuid
+                          AND app_variant_id = $2::uuid
+                          AND is_active = TRUE
+                          AND role = 'admin'
+                    )
+                    """,
+                    user_id,
+                    app_variant_id,
+                )
+                if not is_admin:
+                    raise MessageError("message_admin_required")
+            else:
+                recipient_is_discoverable = await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM finds
+                        WHERE user_id = $1::uuid
+                          AND allow_public = TRUE
+                          AND deleted = FALSE
+                    )
+                    """,
+                    recipient_user_id,
+                )
+                if not recipient_is_discoverable:
+                    raise MessageError("message_recipient_unavailable")
+                blocked = await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM user_message_blocks
+                        WHERE app_variant_id = $1::uuid
+                          AND (
+                            (blocker_user_id = $2::uuid AND blocked_user_id = $3::uuid)
+                            OR
+                            (blocker_user_id = $3::uuid AND blocked_user_id = $2::uuid)
+                          )
+                    )
+                    """,
+                    app_variant_id,
+                    user_id,
+                    recipient_user_id,
+                )
+                if blocked:
+                    raise MessageError("message_blocked")
+
+            sent_recently = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM messages
+                WHERE sender_id = $1::uuid
+                  AND created_at > now() - interval '1 minute'
+                """,
+                user_id,
+            )
+            if sent_recently >= MAX_MESSAGES_PER_MINUTE:
+                raise MessageError("message_rate_limited")
+
+            conversation = await conn.fetchrow(
+                """
+                INSERT INTO message_conversations (
+                    app_variant_id,
+                    participant_low_id,
+                    participant_high_id,
+                    conversation_type,
+                    admin_sender_id,
+                    low_last_read_at,
+                    high_last_read_at
+                )
+                VALUES (
+                    $1::uuid, $2::uuid, $3::uuid, $4, $5::uuid,
+                    CASE WHEN $2::uuid = $6::uuid THEN now() END,
+                    CASE WHEN $3::uuid = $6::uuid THEN now() END
+                )
+                ON CONFLICT DO NOTHING
+                RETURNING id
+                """,
+                app_variant_id,
+                participant_low_id,
+                participant_high_id,
+                conversation_type,
+                admin_sender_id,
+                user_id,
+            )
+            if conversation is None:
+                conversation = await conn.fetchrow(
+                    """
+                    SELECT id
+                    FROM message_conversations
+                    WHERE app_variant_id = $1::uuid
+                      AND participant_low_id = $2::uuid
+                      AND participant_high_id = $3::uuid
+                      AND conversation_type = $4
+                      AND admin_sender_id IS NOT DISTINCT FROM $5::uuid
+                    """,
+                    app_variant_id,
+                    participant_low_id,
+                    participant_high_id,
+                    conversation_type,
+                    admin_sender_id,
+                )
+            if conversation is None:
+                raise MessageError("message_conversation_unavailable")
+
+            conversation_id = str(conversation["id"])
+            sender_role = "admin" if conversation_type == "admin" else "user"
+            await conn.execute(
+                """
+                INSERT INTO messages (conversation_id, sender_id, sender_role, body)
+                VALUES ($1::uuid, $2::uuid, $3, $4)
+                """,
+                conversation_id,
+                user_id,
+                sender_role,
+                text,
+            )
+            await conn.execute(
+                """
+                UPDATE message_conversations
+                SET low_last_read_at = CASE
+                        WHEN participant_low_id = $2::uuid THEN now()
+                        ELSE low_last_read_at
+                    END,
+                    high_last_read_at = CASE
+                        WHEN participant_high_id = $2::uuid THEN now()
+                        ELSE high_last_read_at
+                    END
+                WHERE id = $1::uuid
+                """,
+                conversation_id,
+                user_id,
+            )
+            return conversation_id
+    finally:
+        await release_db_connection(conn)
+
+
+async def send_message(
+    *,
+    conversation_id: str,
+    user_id: str,
+    app_variant_id: str,
+    text: str,
+) -> dict:
+    """Send a message if the sender is allowed in the conversation."""
+    conn = await get_db_connection()
+    try:
+        async with conn.transaction():
+            conversation = await conn.fetchrow(
+                """
+                SELECT participant_low_id, participant_high_id,
+                       conversation_type, admin_sender_id
+                FROM message_conversations
+                WHERE id = $1::uuid AND app_variant_id = $2::uuid
+                FOR UPDATE
+                """,
+                conversation_id,
+                app_variant_id,
+            )
+            if conversation is None:
+                raise MessageError("message_conversation_not_found")
+
+            participant_low_id = str(conversation["participant_low_id"])
+            participant_high_id = str(conversation["participant_high_id"])
+            if user_id not in {participant_low_id, participant_high_id}:
+                raise MessageError("message_forbidden")
+
+            conversation_type = conversation["conversation_type"]
+            if conversation_type == "direct":
+                blocked = await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM user_message_blocks
+                        WHERE app_variant_id = $1::uuid
+                          AND (
+                            (blocker_user_id = $2::uuid AND blocked_user_id = $3::uuid)
+                            OR
+                            (blocker_user_id = $3::uuid AND blocked_user_id = $2::uuid)
+                          )
+                    )
+                    """,
+                    app_variant_id,
+                    participant_low_id,
+                    participant_high_id,
+                )
+                if blocked:
+                    raise MessageError("message_blocked")
+                sender_role = "user"
+            elif str(conversation["admin_sender_id"]) == user_id:
+                is_admin = await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM user_variant_memberships
+                        WHERE user_id = $1::uuid
+                          AND app_variant_id = $2::uuid
+                          AND is_active = TRUE
+                          AND role = 'admin'
+                    )
+                    """,
+                    user_id,
+                    app_variant_id,
+                )
+                if not is_admin:
+                    raise MessageError("message_admin_required")
+                sender_role = "admin"
+            else:
+                sender_role = "user"
+
+            sent_recently = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM messages
+                WHERE sender_id = $1::uuid
+                  AND created_at > now() - interval '1 minute'
+                """,
+                user_id,
+            )
+            if sent_recently >= MAX_MESSAGES_PER_MINUTE:
+                raise MessageError("message_rate_limited")
+
+            row = await conn.fetchrow(
+                """
+                INSERT INTO messages (conversation_id, sender_id, sender_role, body)
+                VALUES ($1::uuid, $2::uuid, $3, $4)
+                RETURNING id, created_at
+                """,
+                conversation_id,
+                user_id,
+                sender_role,
+                text,
+            )
+            await conn.execute(
+                """
+                UPDATE message_conversations
+                SET low_last_read_at = CASE
+                        WHEN participant_low_id = $2::uuid THEN now()
+                        ELSE low_last_read_at
+                    END,
+                    high_last_read_at = CASE
+                        WHEN participant_high_id = $2::uuid THEN now()
+                        ELSE high_last_read_at
+                    END
+                WHERE id = $1::uuid
+                """,
+                conversation_id,
+                user_id,
+            )
+            return {
+                "id": str(row["id"]),
+                "conversationId": conversation_id,
+                "senderUserId": user_id,
+                "senderRole": sender_role,
+                "text": text,
+                "createdAt": row["created_at"],
+            }
+    finally:
+        await release_db_connection(conn)
+
+
+async def list_message_conversations(
+    *,
+    user_id: str,
+    app_variant_id: str,
+) -> List[dict]:
+    """List conversations visible to a user with last message and unread count."""
+    conn = await get_db_connection()
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT c.id, c.conversation_type,
+                   CASE WHEN c.participant_low_id = $2::uuid
+                        THEN c.participant_high_id ELSE c.participant_low_id
+                   END AS peer_user_id,
+                   COALESCE(
+                       peer.display_nickname,
+                       CASE WHEN c.participant_low_id = $2::uuid
+                            THEN c.participant_high_id::text
+                            ELSE c.participant_low_id::text
+                       END
+                   ) AS peer_nickname,
+                   latest.body AS last_message,
+                   latest.created_at AS last_message_at,
+                   (
+                       SELECT COUNT(*)
+                       FROM messages unread
+                       WHERE unread.conversation_id = c.id
+                         AND unread.sender_id <> $2::uuid
+                         AND unread.created_at > COALESCE(
+                             CASE WHEN c.participant_low_id = $2::uuid
+                                  THEN c.low_last_read_at
+                                  ELSE c.high_last_read_at
+                             END,
+                             '-infinity'::timestamptz
+                         )
+                   ) AS unread_count,
+                   EXISTS (
+                       SELECT 1 FROM user_message_blocks b
+                       WHERE b.app_variant_id = c.app_variant_id
+                         AND b.blocker_user_id = $2::uuid
+                         AND b.blocked_user_id = CASE
+                             WHEN c.participant_low_id = $2::uuid
+                             THEN c.participant_high_id
+                             ELSE c.participant_low_id
+                         END
+                   ) AS blocked_by_me,
+                   EXISTS (
+                       SELECT 1 FROM user_message_blocks b
+                       WHERE b.app_variant_id = c.app_variant_id
+                         AND b.blocker_user_id = CASE
+                             WHEN c.participant_low_id = $2::uuid
+                             THEN c.participant_high_id
+                             ELSE c.participant_low_id
+                         END
+                         AND b.blocked_user_id = $2::uuid
+                   ) AS blocked_by_peer,
+                   (
+                       c.conversation_type = 'admin'
+                       OR NOT EXISTS (
+                           SELECT 1 FROM user_message_blocks b
+                           WHERE b.app_variant_id = c.app_variant_id
+                             AND (
+                               (b.blocker_user_id = c.participant_low_id
+                                AND b.blocked_user_id = c.participant_high_id)
+                               OR
+                               (b.blocker_user_id = c.participant_high_id
+                                AND b.blocked_user_id = c.participant_low_id)
+                             )
+                       )
+                   ) AS can_send
+            FROM message_conversations c
+            LEFT JOIN profiles peer ON peer.id = CASE
+                WHEN c.participant_low_id = $2::uuid
+                THEN c.participant_high_id ELSE c.participant_low_id
+            END
+            LEFT JOIN LATERAL (
+                SELECT body, created_at
+                FROM messages
+                WHERE conversation_id = c.id
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+            ) latest ON TRUE
+            WHERE c.app_variant_id = $1::uuid
+              AND $2::uuid IN (c.participant_low_id, c.participant_high_id)
+            ORDER BY latest.created_at DESC NULLS LAST, c.created_at DESC
+            """,
+            app_variant_id,
+            user_id,
+        )
+        return [
+            {
+                "conversationId": str(row["id"]),
+                "conversationType": row["conversation_type"],
+                "peerUserId": str(row["peer_user_id"]),
+                "peerNickname": row["peer_nickname"],
+                "lastMessage": row["last_message"],
+                "lastMessageAt": row["last_message_at"],
+                "unreadCount": int(row["unread_count"]),
+                "blockedByMe": row["blocked_by_me"],
+                "blockedByPeer": row["blocked_by_peer"],
+                "canSend": row["can_send"],
+            }
+            for row in rows
+        ]
+    finally:
+        await release_db_connection(conn)
+
+
+async def get_message_unread_count(*, user_id: str, app_variant_id: str) -> int:
+    """Count unread incoming messages across the user's conversations."""
+    conn = await get_db_connection()
+    try:
+        count = await conn.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM messages m
+            JOIN message_conversations c ON c.id = m.conversation_id
+            WHERE c.app_variant_id = $1::uuid
+              AND $2::uuid IN (c.participant_low_id, c.participant_high_id)
+              AND m.sender_id <> $2::uuid
+              AND m.created_at > COALESCE(
+                  CASE WHEN c.participant_low_id = $2::uuid
+                       THEN c.low_last_read_at
+                       ELSE c.high_last_read_at
+                  END,
+                  '-infinity'::timestamptz
+              )
+            """,
+            app_variant_id,
+            user_id,
+        )
+        return int(count)
+    finally:
+        await release_db_connection(conn)
+
+
+async def list_conversation_messages(
+    *,
+    conversation_id: str,
+    user_id: str,
+    app_variant_id: str,
+    limit: int = 50,
+) -> List[dict]:
+    """Fetch the newest messages visible to a conversation participant."""
+    conn = await get_db_connection()
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT m.id, m.sender_id, m.sender_role, m.body, m.created_at,
+                   p.display_nickname
+            FROM messages m
+            JOIN message_conversations c ON c.id = m.conversation_id
+            LEFT JOIN profiles p ON p.id = m.sender_id
+            WHERE m.conversation_id = $1::uuid
+              AND c.app_variant_id = $2::uuid
+              AND $3::uuid IN (c.participant_low_id, c.participant_high_id)
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT $4
+            """,
+            conversation_id,
+            app_variant_id,
+            user_id,
+            limit,
+        )
+        return [
+            {
+                "id": str(row["id"]),
+                "senderUserId": str(row["sender_id"]),
+                "senderRole": row["sender_role"],
+                "senderNickname": row["display_nickname"],
+                "text": row["body"],
+                "createdAt": row["created_at"],
+            }
+            for row in reversed(rows)
+        ]
+    finally:
+        await release_db_connection(conn)
+
+
+async def mark_conversation_read(
+    *,
+    conversation_id: str,
+    user_id: str,
+    app_variant_id: str,
+) -> bool:
+    """Move the participant's unread cursor to the current time."""
+    conn = await get_db_connection()
+    try:
+        result = await conn.execute(
+            """
+            UPDATE message_conversations
+            SET low_last_read_at = CASE
+                    WHEN participant_low_id = $2::uuid THEN now()
+                    ELSE low_last_read_at
+                END,
+                high_last_read_at = CASE
+                    WHEN participant_high_id = $2::uuid THEN now()
+                    ELSE high_last_read_at
+                END
+            WHERE id = $1::uuid
+              AND app_variant_id = $3::uuid
+              AND $2::uuid IN (participant_low_id, participant_high_id)
+            """,
+            conversation_id,
+            user_id,
+            app_variant_id,
+        )
+        return result == "UPDATE 1"
+    finally:
+        await release_db_connection(conn)
+
+
+async def block_message_user(
+    *,
+    blocker_user_id: str,
+    blocked_user_id: str,
+    app_variant_id: str,
+) -> None:
+    """Block a messaging peer for the current app variant."""
+    if blocker_user_id == blocked_user_id:
+        raise MessageError("message_self")
+    conn = await get_db_connection()
+    try:
+        active_member = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM user_variant_memberships
+                WHERE user_id = $1::uuid
+                  AND app_variant_id = $2::uuid
+                  AND is_active = TRUE
+            )
+            """,
+            blocked_user_id,
+            app_variant_id,
+        )
+        if not active_member:
+            raise MessageError("message_recipient_unavailable")
+        await conn.execute(
+            """
+            INSERT INTO user_message_blocks (
+                app_variant_id, blocker_user_id, blocked_user_id
+            )
+            VALUES ($1::uuid, $2::uuid, $3::uuid)
+            ON CONFLICT DO NOTHING
+            """,
+            app_variant_id,
+            blocker_user_id,
+            blocked_user_id,
+        )
+    finally:
+        await release_db_connection(conn)
+
+
+async def unblock_message_user(
+    *,
+    blocker_user_id: str,
+    blocked_user_id: str,
+    app_variant_id: str,
+) -> None:
+    """Remove a messaging block owned by the current user."""
+    conn = await get_db_connection()
+    try:
+        await conn.execute(
+            """
+            DELETE FROM user_message_blocks
+            WHERE app_variant_id = $1::uuid
+              AND blocker_user_id = $2::uuid
+              AND blocked_user_id = $3::uuid
+            """,
+            app_variant_id,
+            blocker_user_id,
+            blocked_user_id,
+        )
+    finally:
+        await release_db_connection(conn)
+
+
+async def list_blocked_message_users(
+    *,
+    blocker_user_id: str,
+    app_variant_id: str,
+) -> List[dict]:
+    conn = await get_db_connection()
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT b.blocked_user_id, p.display_nickname
+            FROM user_message_blocks b
+            LEFT JOIN profiles p ON p.id = b.blocked_user_id
+            WHERE b.app_variant_id = $1::uuid
+              AND b.blocker_user_id = $2::uuid
+            ORDER BY p.display_nickname NULLS LAST, b.created_at DESC
+            """,
+            app_variant_id,
+            blocker_user_id,
+        )
+        return [
+            {
+                "userId": str(row["blocked_user_id"]),
+                "displayNickname": row["display_nickname"],
+            }
+            for row in rows
+        ]
+    finally:
+        await release_db_connection(conn)
+
+
 async def get_user_profile(user_id: str) -> Optional[dict]:
     """Fetch profile data for a user including earned badge codes."""
     conn = await get_db_connection()
@@ -1742,7 +2420,8 @@ async def get_user_active_variant(user_id: str) -> Optional[dict]:
             """
             SELECT v.id, v.code, v.display_name, v.default_language_code,
                    v.default_map_center_lat, v.default_map_center_lng,
-                   v.default_map_zoom, v.topmenu_icon_set, v.theme_tokens
+                   v.default_map_zoom, v.topmenu_icon_set, v.theme_tokens,
+                   m.role
             FROM user_variant_memberships m
             JOIN app_variants v ON v.id = m.app_variant_id
             WHERE m.user_id = $1::uuid
@@ -1765,6 +2444,7 @@ async def get_user_active_variant(user_id: str) -> Optional[dict]:
             "defaultMapZoom": float(row["default_map_zoom"]),
             "topmenuIconSet": row["topmenu_icon_set"],
             "themeTokens": row["theme_tokens"],
+            "role": row["role"],
         }
     finally:
         await release_db_connection(conn)

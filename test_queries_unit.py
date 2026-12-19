@@ -766,3 +766,82 @@ async def test_resolve_share_returns_current_group_members_with_exact_locations(
 
     conn.fetch.return_value = []
     assert await queries.resolve_find_share("revoked", "viewer") is None
+
+
+@pytest.mark.asyncio
+async def test_active_variant_includes_server_membership_role(monkeypatch):
+    conn = AsyncMock()
+    conn.fetchrow.return_value = {
+        "id": "variant-id",
+        "code": "forago-sk",
+        "display_name": "ForaGo SK",
+        "default_language_code": "sk",
+        "default_map_center_lat": 48.6,
+        "default_map_center_lng": 19.7,
+        "default_map_zoom": 7.2,
+        "topmenu_icon_set": {},
+        "theme_tokens": {},
+        "role": "admin",
+    }
+    monkeypatch.setattr(queries, "get_db_connection", AsyncMock(return_value=conn))
+    monkeypatch.setattr(queries, "release_db_connection", AsyncMock())
+
+    variant = await queries.get_user_active_variant("user-id")
+
+    assert variant["role"] == "admin"
+    assert "m.role" in conn.fetchrow.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_direct_message_requires_recipient_with_public_find(monkeypatch):
+    conn = AsyncMock()
+    conn.transaction = MagicMock(
+        return_value=MagicMock(
+            __aenter__=AsyncMock(),
+            __aexit__=AsyncMock(return_value=False),
+        )
+    )
+    conn.fetchval.side_effect = [2, False]
+    monkeypatch.setattr(queries, "get_db_connection", AsyncMock(return_value=conn))
+    monkeypatch.setattr(queries, "release_db_connection", AsyncMock())
+
+    with pytest.raises(queries.MessageError, match="message_recipient_unavailable"):
+        await queries.create_message_conversation(
+            user_id="00000000-0000-0000-0000-000000000001",
+            recipient_user_id="00000000-0000-0000-0000-000000000002",
+            app_variant_id="00000000-0000-0000-0000-000000000003",
+            text="Hello",
+        )
+
+    eligibility_sql = conn.fetchval.await_args_list[1].args[0]
+    assert "FROM finds" in eligibility_sql
+    conn.fetchrow.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_admin_conversation_bypasses_direct_message_block_checks(monkeypatch):
+    conn = AsyncMock()
+    conn.transaction = MagicMock(
+        return_value=MagicMock(
+            __aenter__=AsyncMock(),
+            __aexit__=AsyncMock(return_value=False),
+        )
+    )
+    conn.fetchval.side_effect = [2, True, 0]
+    conn.fetchrow.return_value = {"id": "conversation-id"}
+    monkeypatch.setattr(queries, "get_db_connection", AsyncMock(return_value=conn))
+    monkeypatch.setattr(queries, "release_db_connection", AsyncMock())
+
+    conversation_id = await queries.create_message_conversation(
+        user_id="00000000-0000-0000-0000-000000000001",
+        recipient_user_id="00000000-0000-0000-0000-000000000002",
+        app_variant_id="00000000-0000-0000-0000-000000000003",
+        text="Hello",
+        conversation_type="admin",
+    )
+
+    assert conversation_id == "conversation-id"
+    statements = [call.args[0] for call in conn.fetchval.await_args_list]
+    assert all("user_message_blocks" not in statement for statement in statements)
+    assert all("FROM finds" not in statement for statement in statements)
+    assert conn.fetchrow.await_args.args[4] == "admin"

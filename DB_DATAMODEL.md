@@ -1,10 +1,7 @@
 # ForaGo DB Datamodel (Current State)
 
-This document describes the current, implemented PostgreSQL datamodel based on migrations:
-- 001_create_finds.sql
-- 002_create_find_images.sql
-- 003_create_find_comments.sql
-- 019_create_find_likes_and_comment_flag.sql
+This document describes the current, implemented PostgreSQL datamodel based on
+migrations 001-026, including `026_create_messages.sql`.
 
 ## 1) Entity Relationship Overview
 
@@ -154,3 +151,22 @@ Recommended next migration(s):
 - find_images maps to RecordImageRef list
 - find_comments maps to RecordComment list
 - find_likes and flagged find_comments provide engagement counts; counts are computed by queries, not stored on finds.
+
+## 8) Messaging
+
+The messaging system is scoped to an app variant and uses three tables:
+
+- `message_conversations` stores a normalized participant pair, the `direct` or
+  `admin` conversation type, the admin who initiated admin conversations, and
+  each participant's read cursor.
+- `messages` stores sender identity/role, text (1-2,000 characters), and its
+  creation timestamp. Deleting a conversation cascades to its messages.
+- `user_message_blocks` stores directional user blocks per app variant.
+
+Direct conversations are unique per participant pair and variant. Admin
+conversations are unique per pair, variant, and initiating admin. Either-side
+blocking prevents further direct messages; admin conversations intentionally
+bypass blocks. Admin search and send permissions are checked against the
+authenticated user's active server-side membership role, not a client flag.
+The API uses authenticated requests and the database tables have RLS enabled
+without client policies; access is through the backend.

@@ -67,6 +67,18 @@ from queries import (
     create_find_share,
     revoke_find_shares,
     resolve_find_share,
+    MessageError,
+    MAX_MESSAGE_LENGTH,
+    search_message_recipients,
+    create_message_conversation,
+    send_message,
+    list_message_conversations,
+    get_message_unread_count,
+    list_conversation_messages,
+    mark_conversation_read,
+    block_message_user,
+    unblock_message_user,
+    list_blocked_message_users,
 )
 
 # ============ LOGGING SETUP ============
@@ -168,6 +180,80 @@ class CreateCommentRequest(BaseModel):
             raise ValueError("Comment text must be at most 1000 characters")
         return normalized
 
+
+class MessageStartRequest(BaseModel):
+    recipientUserId: UUID
+    text: str
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Message text must not be empty")
+        if len(normalized) > MAX_MESSAGE_LENGTH:
+            raise ValueError(
+                f"Message text must be at most {MAX_MESSAGE_LENGTH} characters"
+            )
+        return normalized
+
+
+class MessageSendRequest(BaseModel):
+    text: str
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Message text must not be empty")
+        if len(normalized) > MAX_MESSAGE_LENGTH:
+            raise ValueError(
+                f"Message text must be at most {MAX_MESSAGE_LENGTH} characters"
+            )
+        return normalized
+
+
+class MessageConversationResponse(BaseModel):
+    conversationId: str
+    conversationType: Literal["direct", "admin"]
+    peerUserId: str
+    peerNickname: str
+    lastMessage: Optional[str] = None
+    lastMessageAt: Optional[datetime] = None
+    unreadCount: int
+    blockedByMe: bool
+    blockedByPeer: bool
+    canSend: bool
+
+
+class MessageResponse(BaseModel):
+    id: str
+    senderUserId: str
+    senderRole: Literal["user", "admin"]
+    senderNickname: Optional[str] = None
+    text: str
+    createdAt: datetime
+
+
+class MessageStartedResponse(BaseModel):
+    conversationId: str
+
+
+class MessageRecipientResponse(BaseModel):
+    userId: str
+    displayNickname: str
+
+
+class MessageUnreadCountResponse(BaseModel):
+    unreadCount: int
+
+
+class BlockedMessageUserResponse(BaseModel):
+    userId: str
+    displayNickname: Optional[str] = None
+
+
 class PublicFindRecord(BaseModel):
     id: str
     userId: str
@@ -242,6 +328,7 @@ class UserProfileResponse(BaseModel):
     createdAt: datetime
     updatedAt: datetime
     badges: List[str] = Field(default_factory=list)
+    isAdmin: bool = False
 
 
 class UpdateUserProfileRequest(BaseModel):
@@ -683,6 +770,17 @@ async def auth_me(current_user: AuthUser = Depends(get_current_user)):
     )
 
 
+async def _user_profile_response(profile: dict, user_id: str) -> UserProfileResponse:
+    active_variant = await get_user_active_variant(user_id)
+    return UserProfileResponse(
+        **{
+            **profile,
+            "isAdmin": active_variant is not None
+            and active_variant.get("role") == "admin",
+        }
+    )
+
+
 @app.get("/api/profile", response_model=UserProfileResponse)
 async def get_profile(current_user: AuthUser = Depends(get_current_user)):
     """Return authenticated user's editable profile and preferences."""
@@ -702,7 +800,7 @@ async def get_profile(current_user: AuthUser = Depends(get_current_user)):
                     fallback_nickname=nickname,
                     fallback_display_name=display_name,
                 )
-            return UserProfileResponse(**profile)
+            return await _user_profile_response(profile, current_user.user_id)
 
         if current_user.user_id not in MOCK_PROFILES:
             claims = current_user.claims
@@ -754,7 +852,7 @@ async def patch_profile(
             )
             if updated is None:
                 raise HTTPException(status_code=404, detail="Profile not found")
-            return UserProfileResponse(**updated)
+            return await _user_profile_response(updated, current_user.user_id)
 
         if current_user.user_id not in MOCK_PROFILES:
             _ = await get_profile(current_user)
@@ -782,6 +880,248 @@ async def patch_profile(
         if "ux_profiles_display_nickname_lower" in detail or "duplicate key" in detail.lower():
             raise HTTPException(status_code=409, detail="Display nickname is already in use")
         raise HTTPException(status_code=500, detail=f"Failed to update profile: {detail}")
+
+
+def _raise_message_error(error: MessageError) -> None:
+    status_by_code = {
+        "message_self": 400,
+        "message_recipient_unavailable": 404,
+        "message_conversation_unavailable": 409,
+        "message_conversation_not_found": 404,
+        "message_forbidden": 404,
+        "message_blocked": 403,
+        "message_admin_required": 403,
+        "message_rate_limited": 429,
+    }
+    raise HTTPException(
+        status_code=status_by_code.get(error.code, 400),
+        detail=error.code,
+    ) from error
+
+
+async def _message_variant(current_user: AuthUser) -> dict:
+    if settings.data_source_mode != "db":
+        raise HTTPException(status_code=503, detail="Messaging requires database mode")
+    variant = await get_user_active_variant(current_user.user_id)
+    if variant is None:
+        raise HTTPException(status_code=404, detail="No active variant found for user")
+    return variant
+
+
+@app.get(
+    "/api/messages/conversations",
+    response_model=List[MessageConversationResponse],
+)
+async def get_message_conversations(
+    current_user: AuthUser = Depends(get_current_user),
+):
+    variant = await _message_variant(current_user)
+    return await list_message_conversations(
+        user_id=current_user.user_id,
+        app_variant_id=variant["id"],
+    )
+
+
+@app.get(
+    "/api/messages/unread-count",
+    response_model=MessageUnreadCountResponse,
+)
+async def get_message_unread_count_route(
+    current_user: AuthUser = Depends(get_current_user),
+):
+    variant = await _message_variant(current_user)
+    count = await get_message_unread_count(
+        user_id=current_user.user_id,
+        app_variant_id=variant["id"],
+    )
+    return MessageUnreadCountResponse(unreadCount=count)
+
+
+@app.get(
+    "/api/messages/recipients",
+    response_model=List[MessageRecipientResponse],
+)
+async def get_message_recipients(
+    q: str = Query(min_length=2, max_length=40),
+    current_user: AuthUser = Depends(get_current_user),
+):
+    variant = await _message_variant(current_user)
+    recipients = await search_message_recipients(
+        user_id=current_user.user_id,
+        app_variant_id=variant["id"],
+        search_query=q,
+    )
+    return [MessageRecipientResponse(**recipient) for recipient in recipients]
+
+
+@app.get(
+    "/api/messages/admin/recipients",
+    response_model=List[MessageRecipientResponse],
+)
+async def get_admin_message_recipients(
+    q: str = Query(min_length=2, max_length=40),
+    current_user: AuthUser = Depends(get_current_user),
+):
+    variant = await _message_variant(current_user)
+    if variant.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="message_admin_required")
+    recipients = await search_message_recipients(
+        user_id=current_user.user_id,
+        app_variant_id=variant["id"],
+        search_query=q,
+        admin_search=True,
+    )
+    return [MessageRecipientResponse(**recipient) for recipient in recipients]
+
+
+@app.post(
+    "/api/messages/conversations",
+    response_model=MessageStartedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def start_message_conversation(
+    request: MessageStartRequest,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    variant = await _message_variant(current_user)
+    try:
+        conversation_id = await create_message_conversation(
+            user_id=current_user.user_id,
+            recipient_user_id=str(request.recipientUserId),
+            app_variant_id=variant["id"],
+            text=request.text,
+            conversation_type="direct",
+        )
+        return MessageStartedResponse(conversationId=conversation_id)
+    except MessageError as error:
+        _raise_message_error(error)
+
+
+@app.post(
+    "/api/messages/admin/conversations",
+    response_model=MessageStartedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def start_admin_message_conversation(
+    request: MessageStartRequest,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    variant = await _message_variant(current_user)
+    if variant.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="message_admin_required")
+    try:
+        conversation_id = await create_message_conversation(
+            user_id=current_user.user_id,
+            recipient_user_id=str(request.recipientUserId),
+            app_variant_id=variant["id"],
+            text=request.text,
+            conversation_type="admin",
+        )
+        return MessageStartedResponse(conversationId=conversation_id)
+    except MessageError as error:
+        _raise_message_error(error)
+
+
+@app.get(
+    "/api/messages/conversations/{conversation_id}/messages",
+    response_model=List[MessageResponse],
+)
+async def get_conversation_messages_route(
+    conversation_id: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: AuthUser = Depends(get_current_user),
+):
+    _validate_uuid_path(conversation_id)
+    variant = await _message_variant(current_user)
+    try:
+        messages = await list_conversation_messages(
+            conversation_id=conversation_id,
+            user_id=current_user.user_id,
+            app_variant_id=variant["id"],
+            limit=limit,
+        )
+        if not await mark_conversation_read(
+            conversation_id=conversation_id,
+            user_id=current_user.user_id,
+            app_variant_id=variant["id"],
+        ):
+            raise HTTPException(status_code=404, detail="Message conversation not found")
+        return [MessageResponse(**message) for message in messages]
+    except MessageError as error:
+        _raise_message_error(error)
+
+
+@app.post(
+    "/api/messages/conversations/{conversation_id}/messages",
+    response_model=MessageResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_conversation_message(
+    conversation_id: str,
+    request: MessageSendRequest,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    _validate_uuid_path(conversation_id)
+    variant = await _message_variant(current_user)
+    try:
+        message = await send_message(
+            conversation_id=conversation_id,
+            user_id=current_user.user_id,
+            app_variant_id=variant["id"],
+            text=request.text,
+        )
+        return MessageResponse(**message)
+    except MessageError as error:
+        _raise_message_error(error)
+
+
+@app.get(
+    "/api/messages/blocks",
+    response_model=List[BlockedMessageUserResponse],
+)
+async def get_blocked_message_users(
+    current_user: AuthUser = Depends(get_current_user),
+):
+    variant = await _message_variant(current_user)
+    users = await list_blocked_message_users(
+        blocker_user_id=current_user.user_id,
+        app_variant_id=variant["id"],
+    )
+    return [BlockedMessageUserResponse(**user) for user in users]
+
+
+@app.put("/api/messages/blocks/{blocked_user_id}", status_code=204)
+async def put_message_block(
+    blocked_user_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    _validate_uuid_path(blocked_user_id)
+    variant = await _message_variant(current_user)
+    try:
+        await block_message_user(
+            blocker_user_id=current_user.user_id,
+            blocked_user_id=blocked_user_id,
+            app_variant_id=variant["id"],
+        )
+        return Response(status_code=204)
+    except MessageError as error:
+        _raise_message_error(error)
+
+
+@app.delete("/api/messages/blocks/{blocked_user_id}", status_code=204)
+async def delete_message_block(
+    blocked_user_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    _validate_uuid_path(blocked_user_id)
+    variant = await _message_variant(current_user)
+    await unblock_message_user(
+        blocker_user_id=current_user.user_id,
+        blocked_user_id=blocked_user_id,
+        app_variant_id=variant["id"],
+    )
+    return Response(status_code=204)
+
 
 @app.get("/api/health")
 async def health_check():
