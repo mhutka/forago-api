@@ -162,6 +162,34 @@ def test_share_endpoints_require_authentication():
     assert client.delete(f"/api/finds/{find_id}/shares?scope=group").status_code == 401
 
 
+def test_single_public_find_requires_auth_and_never_returns_location(monkeypatch):
+    find_id = "00000000-0000-0000-0000-000000000003"
+    viewer = "00000000-0000-0000-0000-000000000002"
+    path = f"/api/finds/public/{find_id}"
+    assert client.get(path).status_code == 401
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    query = AsyncMock(return_value=[{
+        "id": find_id, "userId": viewer, "date": "2026-01-01T00:00:00Z",
+        "categoryPaths": [], "description": "Test",
+        "clusterHash": "48.14_17.11#center_48.14_17.11",
+        "location": {"latitude": 48.1, "longitude": 17.1},
+    }])
+    monkeypatch.setattr(main, "query_public_finds", query)
+
+    response = client.get(path, headers=auth_headers(viewer))
+    assert response.status_code == 200
+    assert response.json()["id"] == find_id
+    assert "location" not in response.json()
+    assert response.json()["clusterHash"] == "178_63"
+    assert response.headers["cache-control"] == "no-store"
+    query.assert_awaited_once_with(find_id=find_id, current_user_id=viewer)
+
+    query.return_value[0]["clusterHash"] = "not-a-cluster"
+    assert client.get(path, headers=auth_headers(viewer)).status_code == 500
+    query.return_value = []
+    assert client.get(path, headers=auth_headers(viewer)).status_code == 404
+
+
 def test_share_creation_stores_hash_and_revoke_is_owner_scoped(monkeypatch):
     import hashlib
 

@@ -180,6 +180,40 @@ def test_build_find_record_includes_location_only_when_requested():
     assert "location" not in without_location
 
 
+@pytest.mark.asyncio
+async def test_single_public_find_filters_visibility_and_preserves_group_member(monkeypatch):
+    row = {
+        "id": "member", "user_id": "owner", "date": datetime(2026, 1, 1),
+        "title": "Member", "description": "", "cluster_hash": "181_70",
+        "period": None, "find_item_id": None, "group_id": "group",
+        "group_seq": 2,
+    }
+    conn = AsyncMock()
+    conn.fetch.return_value = [row]
+    monkeypatch.setattr(queries, "get_db_connection", AsyncMock(return_value=conn))
+    monkeypatch.setattr(queries, "release_db_connection", AsyncMock())
+    collapse = AsyncMock()
+    monkeypatch.setattr(queries, "_collapse_groups_to_main", collapse)
+    monkeypatch.setattr(queries, "_fetch_group_counts", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_images_and_comments", AsyncMock(return_value=({}, {})))
+    monkeypatch.setattr(queries, "_fetch_like_data", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_find_tag_item_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_find_category_slugs", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_display_nicknames", AsyncMock(return_value={}))
+    monkeypatch.setattr(queries, "_fetch_item_titles", AsyncMock(return_value={}))
+
+    records = await queries.query_public_finds(find_id="member", current_user_id="owner")
+
+    sql, find_id = conn.fetch.await_args.args
+    assert "allow_public = TRUE AND deleted = FALSE" in sql
+    assert "id = $1::uuid" in sql
+    assert "latitude" not in sql and "longitude" not in sql
+    assert find_id == "member"
+    assert records[0]["id"] == "member" and records[0]["groupSeq"] == 2
+    assert "location" not in records[0]
+    collapse.assert_not_awaited()
+
+
 def test_build_find_record_includes_engagement_counts():
     row = {
         "id": "a",

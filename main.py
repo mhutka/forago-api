@@ -6,6 +6,7 @@ Main application file with routes and configuration.
 import logging
 import logging.handlers
 import hashlib
+import math
 import secrets
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Literal, Optional
@@ -1302,6 +1303,50 @@ async def resolve_shared_finds(
     if records is None:
         raise HTTPException(status_code=404, detail="Share not found")
     return records
+
+
+def _public_share_cluster_hash(value: str) -> str:
+    """Keep only the storage grid cell, including for legacy coordinate hashes."""
+    parts = value.split("#", 1)[0].split("_")
+    if len(parts) != 2:
+        raise ValueError("Invalid public find cluster")
+    try:
+        lat_index, lng_index = (int(part) for part in parts)
+    except ValueError:
+        lat, lng = (float(part) for part in parts)
+        if not math.isfinite(lat) or not math.isfinite(lng) or not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            raise ValueError("Invalid public find cluster")
+        # Must match ClusteringService.clusterSizeDegrees in the Flutter app.
+        lat_index, lng_index = math.floor(lat / 0.27), math.floor(lng / 0.27)
+    if not (-334 <= lat_index <= 333 and -667 <= lng_index <= 666):
+        raise ValueError("Invalid public find cluster")
+    return f"{lat_index}_{lng_index}"
+
+
+@app.get("/api/finds/public/{find_id}", response_model=PublicFindRecord)
+async def get_public_find(
+    find_id: str,
+    response: Response,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    """Fetch one public find without exposing its exact coordinates."""
+    response.headers["Cache-Control"] = "no-store"
+    _validate_uuid_path(find_id)
+    if settings.data_source_mode == "db":
+        records = await query_public_finds(
+            find_id=find_id, current_user_id=current_user.user_id
+        )
+        record = PublicFindRecord(**records[0]) if records else None
+    else:
+        record = next((r for r in _public_records_from_mock() if r.id == find_id), None)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Find not found")
+    try:
+        cluster_hash = _public_share_cluster_hash(record.clusterHash)
+    except ValueError as exc:
+        logger.error("Invalid public cluster for find %s", find_id)
+        raise HTTPException(status_code=500, detail="Invalid public find area") from exc
+    return record.model_copy(update={"clusterHash": cluster_hash})
 
 
 @app.post("/api/finds/{find_id}/shares", response_model=FindShareResponse, status_code=201)

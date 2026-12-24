@@ -535,6 +535,7 @@ async def query_public_finds(
     tag_item_ids: Optional[List[str]] = None,
     search_query: Optional[str] = None,
     current_user_id: Optional[str] = None,
+    find_id: Optional[str] = None,
 ) -> List[dict]:
     """Query public finds with shared filters."""
     conn = await get_db_connection()
@@ -545,6 +546,9 @@ async def query_public_finds(
             WHERE allow_public = TRUE AND deleted = FALSE
         """
         params: List[Any] = []
+        if find_id is not None:
+            query += " AND id = $1::uuid"
+            params.append(find_id)
         query, params = _apply_find_filters(
             query=query,
             params=params,
@@ -563,9 +567,10 @@ async def query_public_finds(
         query += " ORDER BY date DESC"
 
         rows = await conn.fetch(query, *params)
-        rows = await _collapse_groups_to_main(
-            conn, rows, _PUBLIC_FIND_COLUMNS, "f.allow_public = TRUE"
-        )
+        if find_id is None:
+            rows = await _collapse_groups_to_main(
+                conn, rows, _PUBLIC_FIND_COLUMNS, "f.allow_public = TRUE"
+            )
 
         find_uuids = [row["id"] for row in rows]
         owner_ids = [row["user_id"] for row in rows]
