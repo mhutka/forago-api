@@ -276,10 +276,9 @@ async def _replace_find_categories(conn: Any, find_id: Any, category_ids: List[s
 
 
 async def resolve_category_ids(
-    app_variant_id: str,
     category_slugs: List[str],
 ) -> List[str]:
-    """Resolve active top-level category slugs for an app variant."""
+    """Resolve active top-level category slugs."""
     if not category_slugs:
         return []
 
@@ -289,12 +288,10 @@ async def resolve_category_ids(
             """
             SELECT id, slug
             FROM categories
-            WHERE app_variant_id = $1::uuid
-              AND parent_category_id IS NULL
+            WHERE parent_category_id IS NULL
               AND is_active = TRUE
-              AND slug = ANY($2::text[])
+              AND slug = ANY($1::text[])
             """,
-            app_variant_id,
             category_slugs,
         )
         ids_by_slug = {row["slug"]: str(row["id"]) for row in rows}
@@ -723,7 +720,6 @@ async def query_finds_nearby(
 
 async def insert_find(
     user_id: str,
-    app_variant_id: str,
     date: datetime,
     title: Optional[str],
     description: str,
@@ -744,8 +740,8 @@ async def insert_find(
     """Insert a new find record into database and return API payload.
 
     With group_id/start_group the find joins a group of the same user. A member
-    inherits app variant, title, date, period and categories from the main find
-    (the one with the lowest group_seq); the first find of a group is the main find.
+    inherits title, date, period and categories from the main find (the one
+    with the lowest group_seq); the first find of a group is the main find.
     """
     derived_period = _period_for_date(date)
     in_group = group_id is not None or start_group or group_anchor_id is not None
@@ -755,13 +751,13 @@ async def insert_find(
     try:
         insert_sql = f"""
             INSERT INTO finds (
-                id, user_id, app_variant_id, date, title, description, cluster_hash,
+                id, user_id, date, title, description, cluster_hash,
                 latitude, longitude, period, find_item_id, group_id, group_seq, captured_at,
                 allow_public
             )
             VALUES (
-                COALESCE($11::uuid, gen_random_uuid()), $1, $2::uuid, $3, $4, $5, $6,
-                $7, $8, $9, $10::uuid, $12::uuid, $13, $14, $15
+                COALESCE($10::uuid, gen_random_uuid()), $1, $2, $3, $4, $5,
+                $6, $7, $8, $9::uuid, $11::uuid, $12, $13, $14
             )
             RETURNING {_PRIVATE_FIND_COLUMNS}
         """
@@ -771,7 +767,6 @@ async def insert_find(
                 row = await conn.fetchrow(
                     insert_sql,
                     user_id,
-                    app_variant_id,
                     date,
                     title,
                     description,
@@ -846,13 +841,12 @@ async def insert_find(
                         group_seq = stats["max_seq"] + 1
 
                     main_row = await conn.fetchrow(
-                        "SELECT id, app_variant_id, title, date, period, allow_public FROM finds "
+                        "SELECT id, title, date, period, allow_public FROM finds "
                         "WHERE group_id = $1::uuid AND deleted = FALSE "
                         "ORDER BY group_seq ASC LIMIT 1",
                         group_id,
                     )
                     if main_row is not None:
-                        app_variant_id = str(main_row["app_variant_id"])
                         title = main_row["title"]
                         date = main_row["date"]
                         derived_period = main_row["period"]
@@ -865,7 +859,6 @@ async def insert_find(
                     row = await conn.fetchrow(
                         insert_sql,
                         user_id,
-                        app_variant_id,
                         date,
                         title,
                         description,
@@ -1211,10 +1204,9 @@ async def insert_find_comment(
                 user_id,
                 text,
                 language_code,
-                app_variant_id,
                 is_misidentification_report
             )
-            SELECT $1::uuid, $2::uuid, $3, 'sk', f.app_variant_id, $4
+            SELECT $1::uuid, $2::uuid, $3, 'sk', $4
             FROM finds f
             WHERE f.id = $1::uuid AND f.allow_public = TRUE AND f.deleted = FALSE
               AND (NOT $4 OR f.user_id <> $2::uuid)
@@ -1320,7 +1312,6 @@ async def set_find_like(
 async def search_message_recipients(
     *,
     user_id: str,
-    app_variant_id: str,
     search_query: str,
     admin_search: bool = False,
 ) -> List[dict]:
@@ -1338,15 +1329,11 @@ async def search_message_recipients(
                 """
                 SELECT p.id, p.display_nickname
                 FROM profiles p
-                JOIN user_variant_memberships m ON m.user_id = p.id
-                WHERE m.app_variant_id = $1::uuid
-                  AND m.is_active = TRUE
-                  AND p.id <> $2::uuid
-                  AND p.display_nickname ILIKE $3
+                WHERE p.id <> $1::uuid
+                  AND p.display_nickname ILIKE $2
                 ORDER BY p.display_nickname
                 LIMIT 20
                 """,
-                app_variant_id,
                 user_id,
                 pattern,
             )
@@ -1355,11 +1342,8 @@ async def search_message_recipients(
                 """
                 SELECT p.id, p.display_nickname
                 FROM profiles p
-                JOIN user_variant_memberships m ON m.user_id = p.id
-                WHERE m.app_variant_id = $1::uuid
-                  AND m.is_active = TRUE
-                  AND p.id <> $2::uuid
-                  AND p.display_nickname ILIKE $3
+                WHERE p.id <> $1::uuid
+                  AND p.display_nickname ILIKE $2
                   AND EXISTS (
                       SELECT 1 FROM finds f
                       WHERE f.user_id = p.id
@@ -1369,7 +1353,6 @@ async def search_message_recipients(
                 ORDER BY p.display_nickname
                 LIMIT 20
                 """,
-                app_variant_id,
                 user_id,
                 pattern,
             )
@@ -1385,7 +1368,6 @@ async def create_message_conversation(
     *,
     user_id: str,
     recipient_user_id: str,
-    app_variant_id: str,
     text: str,
     conversation_type: str = "direct",
 ) -> str:
@@ -1401,33 +1383,27 @@ async def create_message_conversation(
     conn = await get_db_connection()
     try:
         async with conn.transaction():
-            active_members = await conn.fetchval(
+            existing_users = await conn.fetchval(
                 """
-                SELECT COUNT(DISTINCT user_id)
-                FROM user_variant_memberships
-                WHERE app_variant_id = $1::uuid
-                  AND is_active = TRUE
-                  AND user_id = ANY($2::uuid[])
+                SELECT COUNT(DISTINCT id)
+                FROM profiles
+                WHERE id = ANY($1::uuid[])
                 """,
-                app_variant_id,
                 [user_id, recipient_user_id],
             )
-            if active_members != 2:
+            if existing_users != 2:
                 raise MessageError("message_recipient_unavailable")
 
             if conversation_type == "admin":
                 is_admin = await conn.fetchval(
                     """
                     SELECT EXISTS (
-                        SELECT 1 FROM user_variant_memberships
+                        SELECT 1 FROM user_roles
                         WHERE user_id = $1::uuid
-                          AND app_variant_id = $2::uuid
-                          AND is_active = TRUE
                           AND role = 'admin'
                     )
                     """,
                     user_id,
-                    app_variant_id,
                 )
                 if not is_admin:
                     raise MessageError("message_admin_required")
@@ -1449,15 +1425,13 @@ async def create_message_conversation(
                     """
                     SELECT EXISTS (
                         SELECT 1 FROM user_message_blocks
-                        WHERE app_variant_id = $1::uuid
-                          AND (
-                            (blocker_user_id = $2::uuid AND blocked_user_id = $3::uuid)
+                        WHERE (
+                            (blocker_user_id = $1::uuid AND blocked_user_id = $2::uuid)
                             OR
-                            (blocker_user_id = $3::uuid AND blocked_user_id = $2::uuid)
+                            (blocker_user_id = $2::uuid AND blocked_user_id = $1::uuid)
                           )
                     )
                     """,
-                    app_variant_id,
                     user_id,
                     recipient_user_id,
                 )
@@ -1479,7 +1453,6 @@ async def create_message_conversation(
             conversation = await conn.fetchrow(
                 """
                 INSERT INTO message_conversations (
-                    app_variant_id,
                     participant_low_id,
                     participant_high_id,
                     conversation_type,
@@ -1488,14 +1461,13 @@ async def create_message_conversation(
                     high_last_read_at
                 )
                 VALUES (
-                    $1::uuid, $2::uuid, $3::uuid, $4, $5::uuid,
-                    CASE WHEN $2::uuid = $6::uuid THEN now() END,
-                    CASE WHEN $3::uuid = $6::uuid THEN now() END
+                    $1::uuid, $2::uuid, $3, $4::uuid,
+                    CASE WHEN $1::uuid = $5::uuid THEN now() END,
+                    CASE WHEN $2::uuid = $5::uuid THEN now() END
                 )
                 ON CONFLICT DO NOTHING
                 RETURNING id
                 """,
-                app_variant_id,
                 participant_low_id,
                 participant_high_id,
                 conversation_type,
@@ -1507,13 +1479,11 @@ async def create_message_conversation(
                     """
                     SELECT id
                     FROM message_conversations
-                    WHERE app_variant_id = $1::uuid
-                      AND participant_low_id = $2::uuid
-                      AND participant_high_id = $3::uuid
-                      AND conversation_type = $4
-                      AND admin_sender_id IS NOT DISTINCT FROM $5::uuid
+                    WHERE participant_low_id = $1::uuid
+                      AND participant_high_id = $2::uuid
+                      AND conversation_type = $3
+                      AND admin_sender_id IS NOT DISTINCT FROM $4::uuid
                     """,
-                    app_variant_id,
                     participant_low_id,
                     participant_high_id,
                     conversation_type,
@@ -1559,7 +1529,6 @@ async def send_message(
     *,
     conversation_id: str,
     user_id: str,
-    app_variant_id: str,
     text: str,
 ) -> dict:
     """Send a message if the sender is allowed in the conversation."""
@@ -1571,11 +1540,10 @@ async def send_message(
                 SELECT participant_low_id, participant_high_id,
                        conversation_type, admin_sender_id
                 FROM message_conversations
-                WHERE id = $1::uuid AND app_variant_id = $2::uuid
+                WHERE id = $1::uuid
                 FOR UPDATE
                 """,
                 conversation_id,
-                app_variant_id,
             )
             if conversation is None:
                 raise MessageError("message_conversation_not_found")
@@ -1591,15 +1559,13 @@ async def send_message(
                     """
                     SELECT EXISTS (
                         SELECT 1 FROM user_message_blocks
-                        WHERE app_variant_id = $1::uuid
-                          AND (
-                            (blocker_user_id = $2::uuid AND blocked_user_id = $3::uuid)
+                        WHERE (
+                            (blocker_user_id = $1::uuid AND blocked_user_id = $2::uuid)
                             OR
-                            (blocker_user_id = $3::uuid AND blocked_user_id = $2::uuid)
+                            (blocker_user_id = $2::uuid AND blocked_user_id = $1::uuid)
                           )
                     )
                     """,
-                    app_variant_id,
                     participant_low_id,
                     participant_high_id,
                 )
@@ -1610,15 +1576,12 @@ async def send_message(
                 is_admin = await conn.fetchval(
                     """
                     SELECT EXISTS (
-                        SELECT 1 FROM user_variant_memberships
+                        SELECT 1 FROM user_roles
                         WHERE user_id = $1::uuid
-                          AND app_variant_id = $2::uuid
-                          AND is_active = TRUE
                           AND role = 'admin'
                     )
                     """,
                     user_id,
-                    app_variant_id,
                 )
                 if not is_admin:
                     raise MessageError("message_admin_required")
@@ -1680,7 +1643,6 @@ async def send_message(
 async def list_message_conversations(
     *,
     user_id: str,
-    app_variant_id: str,
 ) -> List[dict]:
     """List conversations visible to a user with last message and unread count."""
     conn = await get_db_connection()
@@ -1688,12 +1650,12 @@ async def list_message_conversations(
         rows = await conn.fetch(
             """
             SELECT c.id, c.conversation_type,
-                   CASE WHEN c.participant_low_id = $2::uuid
+                   CASE WHEN c.participant_low_id = $1::uuid
                         THEN c.participant_high_id ELSE c.participant_low_id
                    END AS peer_user_id,
                    COALESCE(
                        peer.display_nickname,
-                       CASE WHEN c.participant_low_id = $2::uuid
+                       CASE WHEN c.participant_low_id = $1::uuid
                             THEN c.participant_high_id::text
                             ELSE c.participant_low_id::text
                        END
@@ -1704,9 +1666,9 @@ async def list_message_conversations(
                        SELECT COUNT(*)
                        FROM messages unread
                        WHERE unread.conversation_id = c.id
-                         AND unread.sender_id <> $2::uuid
+                         AND unread.sender_id <> $1::uuid
                          AND unread.created_at > COALESCE(
-                             CASE WHEN c.participant_low_id = $2::uuid
+                             CASE WHEN c.participant_low_id = $1::uuid
                                   THEN c.low_last_read_at
                                   ELSE c.high_last_read_at
                              END,
@@ -1715,30 +1677,27 @@ async def list_message_conversations(
                    ) AS unread_count,
                    EXISTS (
                        SELECT 1 FROM user_message_blocks b
-                       WHERE b.app_variant_id = c.app_variant_id
-                         AND b.blocker_user_id = $2::uuid
+                       WHERE b.blocker_user_id = $1::uuid
                          AND b.blocked_user_id = CASE
-                             WHEN c.participant_low_id = $2::uuid
+                             WHEN c.participant_low_id = $1::uuid
                              THEN c.participant_high_id
                              ELSE c.participant_low_id
                          END
                    ) AS blocked_by_me,
                    EXISTS (
                        SELECT 1 FROM user_message_blocks b
-                       WHERE b.app_variant_id = c.app_variant_id
-                         AND b.blocker_user_id = CASE
-                             WHEN c.participant_low_id = $2::uuid
+                       WHERE b.blocker_user_id = CASE
+                           WHEN c.participant_low_id = $1::uuid
                              THEN c.participant_high_id
                              ELSE c.participant_low_id
                          END
-                         AND b.blocked_user_id = $2::uuid
+                         AND b.blocked_user_id = $1::uuid
                    ) AS blocked_by_peer,
                    (
                        c.conversation_type = 'admin'
                        OR NOT EXISTS (
                            SELECT 1 FROM user_message_blocks b
-                           WHERE b.app_variant_id = c.app_variant_id
-                             AND (
+                           WHERE (
                                (b.blocker_user_id = c.participant_low_id
                                 AND b.blocked_user_id = c.participant_high_id)
                                OR
@@ -1749,7 +1708,7 @@ async def list_message_conversations(
                    ) AS can_send
             FROM message_conversations c
             LEFT JOIN profiles peer ON peer.id = CASE
-                WHEN c.participant_low_id = $2::uuid
+                WHEN c.participant_low_id = $1::uuid
                 THEN c.participant_high_id ELSE c.participant_low_id
             END
             LEFT JOIN LATERAL (
@@ -1759,11 +1718,9 @@ async def list_message_conversations(
                 ORDER BY created_at DESC, id DESC
                 LIMIT 1
             ) latest ON TRUE
-            WHERE c.app_variant_id = $1::uuid
-              AND $2::uuid IN (c.participant_low_id, c.participant_high_id)
+            WHERE $1::uuid IN (c.participant_low_id, c.participant_high_id)
             ORDER BY latest.created_at DESC NULLS LAST, c.created_at DESC
             """,
-            app_variant_id,
             user_id,
         )
         return [
@@ -1785,7 +1742,7 @@ async def list_message_conversations(
         await release_db_connection(conn)
 
 
-async def get_message_unread_count(*, user_id: str, app_variant_id: str) -> int:
+async def get_message_unread_count(*, user_id: str) -> int:
     """Count unread incoming messages across the user's conversations."""
     conn = await get_db_connection()
     try:
@@ -1794,18 +1751,16 @@ async def get_message_unread_count(*, user_id: str, app_variant_id: str) -> int:
             SELECT COUNT(*)
             FROM messages m
             JOIN message_conversations c ON c.id = m.conversation_id
-            WHERE c.app_variant_id = $1::uuid
-              AND $2::uuid IN (c.participant_low_id, c.participant_high_id)
-              AND m.sender_id <> $2::uuid
+            WHERE $1::uuid IN (c.participant_low_id, c.participant_high_id)
+              AND m.sender_id <> $1::uuid
               AND m.created_at > COALESCE(
-                  CASE WHEN c.participant_low_id = $2::uuid
+                  CASE WHEN c.participant_low_id = $1::uuid
                        THEN c.low_last_read_at
                        ELSE c.high_last_read_at
                   END,
                   '-infinity'::timestamptz
               )
             """,
-            app_variant_id,
             user_id,
         )
         return int(count)
@@ -1817,7 +1772,6 @@ async def list_conversation_messages(
     *,
     conversation_id: str,
     user_id: str,
-    app_variant_id: str,
     limit: int = 50,
 ) -> List[dict]:
     """Fetch the newest messages visible to a conversation participant."""
@@ -1831,13 +1785,11 @@ async def list_conversation_messages(
             JOIN message_conversations c ON c.id = m.conversation_id
             LEFT JOIN profiles p ON p.id = m.sender_id
             WHERE m.conversation_id = $1::uuid
-              AND c.app_variant_id = $2::uuid
-              AND $3::uuid IN (c.participant_low_id, c.participant_high_id)
+              AND $2::uuid IN (c.participant_low_id, c.participant_high_id)
             ORDER BY m.created_at DESC, m.id DESC
-            LIMIT $4
+            LIMIT $3
             """,
             conversation_id,
-            app_variant_id,
             user_id,
             limit,
         )
@@ -1860,7 +1812,6 @@ async def mark_conversation_read(
     *,
     conversation_id: str,
     user_id: str,
-    app_variant_id: str,
 ) -> bool:
     """Move the participant's unread cursor to the current time."""
     conn = await get_db_connection()
@@ -1877,12 +1828,10 @@ async def mark_conversation_read(
                     ELSE high_last_read_at
                 END
             WHERE id = $1::uuid
-              AND app_variant_id = $3::uuid
               AND $2::uuid IN (participant_low_id, participant_high_id)
             """,
             conversation_id,
             user_id,
-            app_variant_id,
         )
         return result == "UPDATE 1"
     finally:
@@ -1893,36 +1842,30 @@ async def block_message_user(
     *,
     blocker_user_id: str,
     blocked_user_id: str,
-    app_variant_id: str,
 ) -> None:
-    """Block a messaging peer for the current app variant."""
+    """Block a messaging peer."""
     if blocker_user_id == blocked_user_id:
         raise MessageError("message_self")
     conn = await get_db_connection()
     try:
-        active_member = await conn.fetchval(
+        recipient_exists = await conn.fetchval(
             """
             SELECT EXISTS (
-                SELECT 1 FROM user_variant_memberships
-                WHERE user_id = $1::uuid
-                  AND app_variant_id = $2::uuid
-                  AND is_active = TRUE
+                SELECT 1 FROM profiles WHERE id = $1::uuid
             )
             """,
             blocked_user_id,
-            app_variant_id,
         )
-        if not active_member:
+        if not recipient_exists:
             raise MessageError("message_recipient_unavailable")
         await conn.execute(
             """
             INSERT INTO user_message_blocks (
-                app_variant_id, blocker_user_id, blocked_user_id
+                blocker_user_id, blocked_user_id
             )
-            VALUES ($1::uuid, $2::uuid, $3::uuid)
+            VALUES ($1::uuid, $2::uuid)
             ON CONFLICT DO NOTHING
             """,
-            app_variant_id,
             blocker_user_id,
             blocked_user_id,
         )
@@ -1934,7 +1877,6 @@ async def unblock_message_user(
     *,
     blocker_user_id: str,
     blocked_user_id: str,
-    app_variant_id: str,
 ) -> None:
     """Remove a messaging block owned by the current user."""
     conn = await get_db_connection()
@@ -1942,11 +1884,9 @@ async def unblock_message_user(
         await conn.execute(
             """
             DELETE FROM user_message_blocks
-            WHERE app_variant_id = $1::uuid
-              AND blocker_user_id = $2::uuid
-              AND blocked_user_id = $3::uuid
+            WHERE blocker_user_id = $1::uuid
+              AND blocked_user_id = $2::uuid
             """,
-            app_variant_id,
             blocker_user_id,
             blocked_user_id,
         )
@@ -1957,7 +1897,6 @@ async def unblock_message_user(
 async def list_blocked_message_users(
     *,
     blocker_user_id: str,
-    app_variant_id: str,
 ) -> List[dict]:
     conn = await get_db_connection()
     try:
@@ -1966,11 +1905,9 @@ async def list_blocked_message_users(
             SELECT b.blocked_user_id, p.display_nickname
             FROM user_message_blocks b
             LEFT JOIN profiles p ON p.id = b.blocked_user_id
-            WHERE b.app_variant_id = $1::uuid
-              AND b.blocker_user_id = $2::uuid
+            WHERE b.blocker_user_id = $1::uuid
             ORDER BY p.display_nickname NULLS LAST, b.created_at DESC
             """,
-            app_variant_id,
             blocker_user_id,
         )
         return [
@@ -2417,46 +2354,27 @@ async def delete_find(find_id: str, user_id: str) -> bool:
         await release_db_connection(conn)
 
 
-async def get_user_active_variant(user_id: str) -> Optional[dict]:
-    """Resolve active/default app variant for a user."""
+async def user_has_role(user_id: str, role: str) -> bool:
+    """Check whether a user has a global application role."""
     conn = await get_db_connection()
     try:
-        row = await conn.fetchrow(
+        has_role = await conn.fetchval(
             """
-            SELECT v.id, v.code, v.display_name, v.default_language_code,
-                   v.default_map_center_lat, v.default_map_center_lng,
-                   v.default_map_zoom, v.topmenu_icon_set, v.theme_tokens,
-                   m.role
-            FROM user_variant_memberships m
-            JOIN app_variants v ON v.id = m.app_variant_id
-            WHERE m.user_id = $1::uuid
-              AND m.is_active = TRUE
-              AND v.is_active = TRUE
-            ORDER BY m.is_default DESC, m.created_at ASC
-            LIMIT 1
+            SELECT EXISTS (
+                SELECT 1 FROM user_roles
+                WHERE user_id = $1::uuid AND role = $2
+            )
             """,
             user_id,
+            role,
         )
-        if row is None:
-            return None
-        return {
-            "id": str(row["id"]),
-            "code": row["code"],
-            "displayName": row["display_name"],
-            "defaultLanguageCode": row["default_language_code"],
-            "defaultMapCenterLat": row["default_map_center_lat"],
-            "defaultMapCenterLng": row["default_map_center_lng"],
-            "defaultMapZoom": float(row["default_map_zoom"]),
-            "topmenuIconSet": row["topmenu_icon_set"],
-            "themeTokens": row["theme_tokens"],
-            "role": row["role"],
-        }
+        return bool(has_role)
     finally:
         await release_db_connection(conn)
 
 
-async def list_top_categories(app_variant_id: str, language_code: str) -> List[dict]:
-    """List top-level categories with localized labels for one variant."""
+async def list_top_categories(language_code: str) -> List[dict]:
+    """List top-level categories with localized labels."""
     conn = await get_db_connection()
     try:
         rows = await conn.fetch(
@@ -2466,13 +2384,11 @@ async def list_top_categories(app_variant_id: str, language_code: str) -> List[d
             FROM categories c
             LEFT JOIN category_translations ct
               ON ct.category_id = c.id
-             AND ct.language_code = $2
-            WHERE c.app_variant_id = $1::uuid
-              AND c.parent_category_id IS NULL
+             AND ct.language_code = $1
+            WHERE c.parent_category_id IS NULL
               AND c.is_active = TRUE
             ORDER BY c.sort_order ASC, c.slug ASC
             """,
-            app_variant_id,
             language_code,
         )
         return [
@@ -2491,7 +2407,6 @@ async def list_top_categories(app_variant_id: str, language_code: str) -> List[d
 
 async def list_category_items(
     user_id: str,
-    app_variant_id: str,
     language_code: str,
     top_category_slug: Optional[str] = None,
     q: Optional[str] = None,
@@ -2521,19 +2436,18 @@ async def list_category_items(
             LEFT JOIN categories p ON p.id = c.parent_category_id
             LEFT JOIN category_item_translations cit
               ON cit.item_id = ci.id
-             AND cit.language_code = $3
+             AND cit.language_code = $2
             LEFT JOIN category_translations ct_top
               ON ct_top.category_id = COALESCE(p.id, c.id)
-             AND ct_top.language_code = $3
-            WHERE ci.app_variant_id = $1::uuid
-              AND ci.visibility_state = 'visible'
+             AND ct_top.language_code = $2
+            WHERE ci.visibility_state = 'visible'
               AND (
                     ci.owner_type = 'admin'
                  OR ci.approval_state = 'approved'
-                 OR ci.created_by_user_id = $2::uuid
+                 OR ci.created_by_user_id = $1::uuid
               )
         """
-        params: List[Any] = [app_variant_id, user_id, language_code]
+        params: List[Any] = [user_id, language_code]
 
         if top_category_slug:
             sql += f" AND COALESCE(p.slug, c.slug) = ${len(params) + 1}"
@@ -2585,7 +2499,6 @@ def _canonicalize_item_title(title: str) -> str:
 
 async def create_category_item(
     user_id: str,
-    app_variant_id: str,
     language_code: str,
     top_category_slug: str,
     category_slug: str,
@@ -2611,9 +2524,8 @@ async def create_category_item(
                 SELECT c.id AS category_id
                 FROM categories c
                 LEFT JOIN categories p ON p.id = c.parent_category_id
-                WHERE c.app_variant_id = $1::uuid
-                  AND c.slug = $2
-                  AND COALESCE(p.slug, c.slug) = $3
+                WHERE c.slug = $1
+                  AND COALESCE(p.slug, c.slug) = $2
                 LIMIT 1
             )
             SELECT ci.id,
@@ -2635,23 +2547,22 @@ async def create_category_item(
             LEFT JOIN categories p ON p.id = c.parent_category_id
             LEFT JOIN category_item_translations cit
               ON cit.item_id = ci.id
-             AND cit.language_code = $6
+             AND cit.language_code = $5
             LEFT JOIN category_translations ct_top
               ON ct_top.category_id = COALESCE(p.id, c.id)
-             AND ct_top.language_code = $6
-            WHERE ci.canonical_key = $4
+             AND ct_top.language_code = $5
+            WHERE ci.canonical_key = $3
               AND ci.visibility_state = 'visible'
               AND (
                     ci.owner_type = 'admin'
                  OR ci.approval_state = 'approved'
-                 OR ci.created_by_user_id = $5::uuid
+                 OR ci.created_by_user_id = $4::uuid
               )
             ORDER BY (ci.owner_type = 'admin') DESC,
-                     (ci.created_by_user_id = $5::uuid) DESC,
+                     (ci.created_by_user_id = $4::uuid) DESC,
                      ci.id
             LIMIT 1
             """,
-            app_variant_id,
             category_slug,
             top_category_slug,
             canonical_key,
@@ -2681,13 +2592,11 @@ async def create_category_item(
                 SELECT c.id AS category_id
                 FROM categories c
                 LEFT JOIN categories p ON p.id = c.parent_category_id
-                WHERE c.app_variant_id = $1::uuid
-                  AND c.slug = $2
-                  AND COALESCE(p.slug, c.slug) = $3
+                WHERE c.slug = $1
+                  AND COALESCE(p.slug, c.slug) = $2
                 LIMIT 1
             ), upserted AS (
                 INSERT INTO category_items (
-                    app_variant_id,
                     category_id,
                     canonical_key,
                     created_by_user_id,
@@ -2695,7 +2604,7 @@ async def create_category_item(
                     visibility_state,
                     approval_state
                 )
-                SELECT $1::uuid, tc.category_id, $4, $5::uuid,
+                SELECT tc.category_id, $3, $4::uuid,
                        'user', 'visible', 'none'
                 FROM target_category tc
                 ON CONFLICT (category_id, canonical_key, created_by_user_id)
@@ -2706,14 +2615,13 @@ async def create_category_item(
             ), inserted_translation AS (
                 INSERT INTO category_item_translations
                     (item_id, language_code, title, description_text)
-                SELECT id, $6, $7, $8 FROM upserted
+                SELECT id, $5, $6, $7 FROM upserted
                 ON CONFLICT (item_id, language_code) DO NOTHING
             )
             SELECT upserted.id, tc.category_id
             FROM target_category tc
             LEFT JOIN upserted ON upserted.category_id = tc.category_id
             """,
-            app_variant_id,
             category_slug,
             top_category_slug,
             canonical_key,
@@ -2783,7 +2691,6 @@ async def create_category_item(
 
 async def resolve_item_context(
     user_id: str,
-    app_variant_id: str,
     item_id: str,
     language_code: str,
 ) -> Optional[dict]:
@@ -2803,9 +2710,8 @@ async def resolve_item_context(
             LEFT JOIN categories p ON p.id = c.parent_category_id
             LEFT JOIN category_item_translations cit
               ON cit.item_id = ci.id
-             AND cit.language_code = $4
-            WHERE ci.id = $3::uuid
-              AND ci.app_variant_id = $2::uuid
+             AND cit.language_code = $3
+            WHERE ci.id = $2::uuid
               AND ci.visibility_state = 'visible'
               AND (
                     ci.owner_type = 'admin'
@@ -2815,7 +2721,6 @@ async def resolve_item_context(
             LIMIT 1
             """,
             user_id,
-            app_variant_id,
             item_id,
             language_code,
         )

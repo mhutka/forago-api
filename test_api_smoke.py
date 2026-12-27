@@ -82,12 +82,19 @@ def test_message_endpoints_require_authentication():
     ).status_code == 401
 
 
+def test_active_variant_endpoint_is_removed():
+    assert client.get(
+        "/api/variants/active",
+        headers=auth_headers(),
+    ).status_code == 404
+
+
 def test_admin_messaging_requires_server_verified_admin_role(monkeypatch):
     monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
     monkeypatch.setattr(
         main,
-        "get_user_active_variant",
-        AsyncMock(return_value={"id": "variant-id", "role": "member"}),
+        "user_has_role",
+        AsyncMock(return_value=False),
     )
     search = AsyncMock(return_value=[])
     create = AsyncMock(return_value="conversation-id")
@@ -120,8 +127,8 @@ def test_admin_can_start_admin_conversation_and_message_is_trimmed(monkeypatch):
     monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
     monkeypatch.setattr(
         main,
-        "get_user_active_variant",
-        AsyncMock(return_value={"id": "variant-id", "role": "admin"}),
+        "user_has_role",
+        AsyncMock(return_value=True),
     )
     create = AsyncMock(return_value="00000000-0000-0000-0000-000000000003")
     monkeypatch.setattr(main, "create_message_conversation", create)
@@ -137,7 +144,6 @@ def test_admin_can_start_admin_conversation_and_message_is_trimmed(monkeypatch):
     create.assert_awaited_once_with(
         user_id=user_id,
         recipient_user_id=recipient_id,
-        app_variant_id="variant-id",
         text="Hello there",
         conversation_type="admin",
     )
@@ -448,10 +454,6 @@ GROUP_FIND_ID = "00000000-0000-0000-0000-0000000000f1"
 def test_add_member_endpoint_passes_anchor_and_allows_optional_species(monkeypatch):
     monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
     monkeypatch.setattr(main, "get_find_owner", AsyncMock(return_value=None))
-    monkeypatch.setattr(main, "get_user_active_variant", AsyncMock(return_value={
-        "id": "00000000-0000-0000-0000-0000000000a1",
-        "defaultLanguageCode": "sk",
-    }))
     insert = AsyncMock(return_value={
         "id": "00000000-0000-0000-0000-0000000000f2",
         "userId": "00000000-0000-0000-0000-000000000001",

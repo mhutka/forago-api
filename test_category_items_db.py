@@ -34,10 +34,9 @@ async def test_user_items_have_separate_ids_and_visible_shared_items_are_reused(
         async with pool.acquire() as conn:
             await conn.execute("""
                 CREATE TABLE categories (
-                    id uuid PRIMARY KEY, app_variant_id uuid NOT NULL,
+                    id uuid PRIMARY KEY,
                     parent_category_id uuid, slug text NOT NULL
                 );
-                CREATE TABLE app_variants (id uuid PRIMARY KEY, code text);
                 CREATE TABLE profiles (
                     id uuid PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now()
                 );
@@ -47,7 +46,7 @@ async def test_user_items_have_separate_ids_and_visible_shared_items_are_reused(
                 );
                 CREATE TABLE category_items (
                     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-                    app_variant_id uuid NOT NULL, category_id uuid NOT NULL,
+                    category_id uuid NOT NULL,
                     canonical_key text, created_by_user_id uuid NOT NULL,
                     owner_type text NOT NULL, visibility_state text NOT NULL,
                     approval_state text NOT NULL,
@@ -70,25 +69,21 @@ async def test_user_items_have_separate_ids_and_visible_shared_items_are_reused(
                     PRIMARY KEY (item_id, badge_id)
                 );
             """)
-            variant, category, user_a, user_b = (uuid4() for _ in range(4))
-            await conn.execute(
-                "INSERT INTO app_variants(id, code) VALUES($1, 'forago-sk')",
-                variant,
-            )
+            category, user_a, user_b = (uuid4() for _ in range(3))
             await conn.execute("INSERT INTO profiles(id) VALUES($1)", user_a)
             await conn.execute(
-                "INSERT INTO categories(id, app_variant_id, slug) VALUES($1, $2, 'mushrooms')",
-                category, variant,
+                "INSERT INTO categories(id, slug) VALUES($1, 'mushrooms')",
+                category,
             )
             legacy_id = await conn.fetchval(
                 """
                 INSERT INTO category_items(
-                    app_variant_id, category_id, canonical_key, created_by_user_id,
+                    category_id, canonical_key, created_by_user_id,
                     owner_type, visibility_state, approval_state
-                ) VALUES($1, $2, 'legacy', $3, 'user', 'visible', 'none')
+                ) VALUES($1, 'legacy', $2, 'user', 'visible', 'none')
                 RETURNING id
                 """,
-                variant, category, user_a,
+                category, user_a,
             )
             migration = (
                 Path(__file__).parent
@@ -112,7 +107,7 @@ async def test_user_items_have_separate_ids_and_visible_shared_items_are_reused(
 
         async def create(user, title):
             return await queries.create_category_item(
-                user_id=str(user), app_variant_id=str(variant),
+                user_id=str(user),
                 language_code="sk", top_category_slug="mushrooms",
                 category_slug="mushrooms", title=title,
             )
@@ -133,12 +128,12 @@ async def test_user_items_have_separate_ids_and_visible_shared_items_are_reused(
             admin_id = await conn.fetchval(
                 """
                 INSERT INTO category_items(
-                    app_variant_id, category_id, canonical_key, created_by_user_id,
+                    category_id, canonical_key, created_by_user_id,
                     owner_type, visibility_state, approval_state
-                ) VALUES($1, $2, 'official', $3, 'admin', 'visible', 'approved')
+                ) VALUES($1, 'official', $2, 'admin', 'visible', 'approved')
                 RETURNING id
                 """,
-                variant, category, user_a,
+                category, user_a,
             )
         assert (await create(user_b, "Official"))["id"] == str(admin_id)
 
@@ -155,10 +150,10 @@ async def test_user_items_have_separate_ids_and_visible_shared_items_are_reused(
             )
 
         visible_a = await queries.list_category_items(
-            str(user_a), str(variant), "sk"
+            str(user_a), "sk"
         )
         visible_b = await queries.list_category_items(
-            str(user_b), str(variant), "sk"
+            str(user_b), "sk"
         )
         assert first["id"] in {item["id"] for item in visible_a}
         assert first["id"] not in {item["id"] for item in visible_b}
@@ -176,7 +171,7 @@ async def test_user_items_have_separate_ids_and_visible_shared_items_are_reused(
             await create(user_a, "Huba vlastna")
         with pytest.raises(ValueError, match="category_item_error_invalid_category"):
             await queries.create_category_item(
-                str(user_a), str(variant), "sk", "missing", "missing", "Missing"
+                str(user_a), "sk", "missing", "missing", "Missing"
             )
 
         psql = shutil.which("psql")

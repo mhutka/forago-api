@@ -497,7 +497,6 @@ async def test_insert_find_returns_item_labels(monkeypatch):
 
     result = await insert_find(
         user_id=user_id,
-        app_variant_id="00000000-0000-0000-0000-000000000789",
         date=datetime(2026, 9, 28),
         title="First animal",
         description="A wildlife find",
@@ -530,7 +529,7 @@ async def test_insert_member_attaches_anchor_and_uses_server_sequence(monkeypatc
         {"group_id": existing_group},
         {"id": existing_group, "user_id": user},
         {"member_count": 1 if existing_group is None else 2, "max_seq": 1 if existing_group is None else 5},
-        {"id": anchor, "app_variant_id": "variant", "title": "Original", "date": now, "period": "MAR_2", "allow_public": False},
+        {"id": anchor, "title": "Original", "date": now, "period": "MAR_2", "allow_public": False},
         row,
     ]
     conn.fetch.return_value = [{"category_id": "category"}]
@@ -546,7 +545,7 @@ async def test_insert_member_attaches_anchor_and_uses_server_sequence(monkeypatc
     monkeypatch.setattr(queries, "_build_find_record", MagicMock(return_value={"id": member}))
 
     await insert_find(
-        user_id=user, app_variant_id="variant", date=now, title="ignored",
+        user_id=user, date=now, title="ignored",
         description="", cluster_hash="c", latitude=1, longitude=2,
         find_id=member, group_anchor_id=anchor,
     )
@@ -554,9 +553,9 @@ async def test_insert_member_attaches_anchor_and_uses_server_sequence(monkeypatc
     calls = conn.fetchrow.await_args_list
     assert "FOR UPDATE" in calls[0].args[0]
     assert calls[0].args[1:] == (anchor, user)
-    assert calls[-1].args[4] == "Original"
-    assert calls[-1].args[13] == (2 if existing_group is None else 6)
-    assert calls[-1].args[15] is False
+    assert calls[-1].args[3] == "Original"
+    assert calls[-1].args[12] == (2 if existing_group is None else 6)
+    assert calls[-1].args[14] is False
     statements = [call.args[0] for call in conn.execute.await_args_list]
     assert any("UPDATE finds SET group_id" in sql for sql in statements) is (existing_group is None)
     assert conn.transaction.return_value.__aexit__.await_args.args == (None, None, None)
@@ -573,7 +572,7 @@ async def test_insert_member_rejects_missing_or_foreign_anchor(monkeypatch):
     monkeypatch.setattr(queries, "release_db_connection", AsyncMock())
     with pytest.raises(queries.FindGroupError, match="group_not_found"):
         await insert_find(
-            user_id="u", app_variant_id="v", date=datetime(2026, 3, 25),
+            user_id="u", date=datetime(2026, 3, 25),
             title="", description="", cluster_hash="c", latitude=1, longitude=2,
             group_anchor_id="anchor",
         )
@@ -592,7 +591,7 @@ async def test_insert_member_failure_rolls_back_anchor_conversion(monkeypatch):
         {"id": "g", "user_id": "u"},
         {"member_count": 1, "max_seq": 1},
         {
-            "id": "anchor", "app_variant_id": "v", "title": "Original",
+            "id": "anchor", "title": "Original",
             "date": datetime(2026, 3, 25), "period": "MAR_2", "allow_public": False,
         },
         RuntimeError("insert failed"),
@@ -602,7 +601,7 @@ async def test_insert_member_failure_rolls_back_anchor_conversion(monkeypatch):
     monkeypatch.setattr(queries, "release_db_connection", AsyncMock())
     with pytest.raises(RuntimeError, match="insert failed"):
         await insert_find(
-            user_id="u", app_variant_id="v", date=datetime(2026, 3, 25),
+            user_id="u", date=datetime(2026, 3, 25),
             title="", description="", cluster_hash="c", latitude=1, longitude=2,
             group_anchor_id="anchor",
         )
@@ -662,8 +661,8 @@ async def test_insert_find_comment_populates_required_metadata(monkeypatch):
 
     query, *params = conn.fetchrow.await_args.args
     assert "language_code" in query
-    assert "app_variant_id" in query
-    assert "SELECT $1::uuid, $2::uuid, $3, 'sk', f.app_variant_id, $4" in query
+    assert "app_variant_id" not in query
+    assert "SELECT $1::uuid, $2::uuid, $3, 'sk', $4" in query
     assert params == [
         "00000000-0000-0000-0000-000000000888",
         "00000000-0000-0000-0000-000000000777",
@@ -803,27 +802,17 @@ async def test_resolve_share_returns_current_group_members_with_exact_locations(
 
 
 @pytest.mark.asyncio
-async def test_active_variant_includes_server_membership_role(monkeypatch):
+async def test_user_role_is_loaded_from_dedicated_table(monkeypatch):
     conn = AsyncMock()
-    conn.fetchrow.return_value = {
-        "id": "variant-id",
-        "code": "forago-sk",
-        "display_name": "ForaGo SK",
-        "default_language_code": "sk",
-        "default_map_center_lat": 48.6,
-        "default_map_center_lng": 19.7,
-        "default_map_zoom": 7.2,
-        "topmenu_icon_set": {},
-        "theme_tokens": {},
-        "role": "admin",
-    }
+    conn.fetchval.return_value = True
     monkeypatch.setattr(queries, "get_db_connection", AsyncMock(return_value=conn))
     monkeypatch.setattr(queries, "release_db_connection", AsyncMock())
 
-    variant = await queries.get_user_active_variant("user-id")
+    assert await queries.user_has_role("user-id", "admin")
 
-    assert variant["role"] == "admin"
-    assert "m.role" in conn.fetchrow.await_args.args[0]
+    query = conn.fetchval.await_args.args[0]
+    assert "FROM user_roles" in query
+    assert conn.fetchval.await_args.args[1:] == ("user-id", "admin")
 
 
 @pytest.mark.asyncio
@@ -843,7 +832,6 @@ async def test_direct_message_requires_recipient_with_public_find(monkeypatch):
         await queries.create_message_conversation(
             user_id="00000000-0000-0000-0000-000000000001",
             recipient_user_id="00000000-0000-0000-0000-000000000002",
-            app_variant_id="00000000-0000-0000-0000-000000000003",
             text="Hello",
         )
 
@@ -869,7 +857,6 @@ async def test_admin_conversation_bypasses_direct_message_block_checks(monkeypat
     conversation_id = await queries.create_message_conversation(
         user_id="00000000-0000-0000-0000-000000000001",
         recipient_user_id="00000000-0000-0000-0000-000000000002",
-        app_variant_id="00000000-0000-0000-0000-000000000003",
         text="Hello",
         conversation_type="admin",
     )
@@ -878,4 +865,4 @@ async def test_admin_conversation_bypasses_direct_message_block_checks(monkeypat
     statements = [call.args[0] for call in conn.fetchval.await_args_list]
     assert all("user_message_blocks" not in statement for statement in statements)
     assert all("FROM finds" not in statement for statement in statements)
-    assert conn.fetchrow.await_args.args[4] == "admin"
+    assert conn.fetchrow.await_args.args[3] == "admin"

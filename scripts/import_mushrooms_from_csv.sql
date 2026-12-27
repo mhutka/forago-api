@@ -5,7 +5,7 @@
 -- 1) Loads raw CSV rows into a temp table.
 -- 2) Cleans data: removes missing Slovak names and duplicates; Latin name is optional.
 -- 2b) Adds first-word aliases from Slovak names (e.g. "Smrcok obycajny" -> "Smrcok").
--- 3) Upserts items into category_items for mushrooms in forago-sk + forago-cz variants.
+-- 3) Upserts items into the global mushrooms category.
 -- 4) Upserts SK/CS translations.
 -- 5) Assigns optional badges from Typ (edible/inedible/poisonous).
 --
@@ -166,18 +166,12 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM app_variants WHERE code IN ('forago-sk', 'forago-cz')) THEN
-        RAISE EXCEPTION 'Required app variants forago-sk/forago-cz not found.';
-    END IF;
-
     IF NOT EXISTS (
         SELECT 1
         FROM categories c
-        JOIN app_variants v ON v.id = c.app_variant_id
-        WHERE v.code IN ('forago-sk', 'forago-cz')
-          AND c.slug = 'mushrooms'
+        WHERE c.slug = 'mushrooms'
     ) THEN
-        RAISE EXCEPTION 'Category slug=mushrooms not found for one or both variants.';
+        RAISE EXCEPTION 'Category slug=mushrooms not found.';
     END IF;
 
     IF NOT EXISTS (SELECT 1 FROM profiles) THEN
@@ -185,14 +179,9 @@ BEGIN
     END IF;
 END $$;
 
-WITH variants AS (
-    SELECT id, code
-    FROM app_variants
-    WHERE code IN ('forago-sk', 'forago-cz')
-), mushroom_categories AS (
-    SELECT c.id AS category_id, c.app_variant_id
+WITH mushroom_categories AS (
+    SELECT c.id AS category_id
     FROM categories c
-    JOIN variants v ON v.id = c.app_variant_id
     WHERE c.slug = 'mushrooms'
 ), creator AS (
     SELECT id AS user_id
@@ -201,7 +190,6 @@ WITH variants AS (
     LIMIT 1
 )
 INSERT INTO category_items (
-    app_variant_id,
     category_id,
     canonical_key,
     created_by_user_id,
@@ -212,7 +200,6 @@ INSERT INTO category_items (
     image_url
 )
 SELECT
-    mc.app_variant_id,
     mc.category_id,
     hc.canonical_key,
     cr.user_id,
@@ -242,11 +229,9 @@ WITH item_map AS (
         hc.badge_code
     FROM category_items ci
     JOIN categories c ON c.id = ci.category_id
-    JOIN app_variants v ON v.id = ci.app_variant_id
     JOIN tmp_huby_clean hc ON hc.canonical_key = ci.canonical_key
     WHERE ci.owner_type = 'admin'
       AND c.slug = 'mushrooms'
-      AND v.code IN ('forago-sk', 'forago-cz')
 )
 INSERT INTO category_item_translations (
     item_id,
@@ -301,11 +286,9 @@ WITH item_map AS (
         hc.badge_code
     FROM category_items ci
     JOIN categories c ON c.id = ci.category_id
-    JOIN app_variants v ON v.id = ci.app_variant_id
     JOIN tmp_huby_clean hc ON hc.canonical_key = ci.canonical_key
     WHERE ci.owner_type = 'admin'
       AND c.slug = 'mushrooms'
-      AND v.code IN ('forago-sk', 'forago-cz')
       AND hc.badge_code IS NOT NULL
 ), creator AS (
     SELECT id AS user_id
@@ -335,9 +318,7 @@ SELECT
         SELECT COUNT(*)
         FROM category_items ci
         JOIN categories c ON c.id = ci.category_id
-        JOIN app_variants v ON v.id = ci.app_variant_id
         WHERE c.slug = 'mushrooms'
-          AND v.code IN ('forago-sk', 'forago-cz')
-    ) AS mushrooms_items_total_variants;
+    ) AS mushrooms_items_total;
 
 COMMIT;

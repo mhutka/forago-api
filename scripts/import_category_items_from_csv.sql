@@ -2,8 +2,8 @@
 --
 -- CSV columns (header required): Slovensky, Latinsky, Cesky, Typ, Mesiace
 -- Rows without a Latin name are skipped (the Latin name is the stable canonical key).
--- Items are created as admin-owned, visible and approved for forago-sk and forago-cz,
--- with SK/CS translations. Re-running updates existing items instead of duplicating them.
+-- Items are created as admin-owned, visible and approved, with SK/CS translations.
+-- Re-running updates existing items instead of duplicating them.
 -- Requires migration 023; user-owned items are not changed by this import.
 --
 -- Usage (psql), one call per CSV:
@@ -83,19 +83,13 @@ BEGIN
         RAISE EXCEPTION 'No valid rows after cleanup. Check CSV format/content.';
     END IF;
 
-    IF NOT EXISTS (SELECT 1 FROM app_variants WHERE code IN ('forago-sk', 'forago-cz')) THEN
-        RAISE EXCEPTION 'Required app variants forago-sk/forago-cz not found.';
-    END IF;
-
     IF NOT EXISTS (
         SELECT 1
         FROM categories c
-        JOIN app_variants v ON v.id = c.app_variant_id
-        WHERE v.code IN ('forago-sk', 'forago-cz')
-          AND c.slug = current_setting('import.category_slug')
+        WHERE c.slug = current_setting('import.category_slug')
           AND c.parent_category_id IS NULL
     ) THEN
-        RAISE EXCEPTION 'Top category slug=% not found for forago-sk/forago-cz.', current_setting('import.category_slug');
+        RAISE EXCEPTION 'Top category slug=% not found.', current_setting('import.category_slug');
     END IF;
 
     IF NOT EXISTS (SELECT 1 FROM profiles) THEN
@@ -104,11 +98,9 @@ BEGIN
 END $$;
 
 WITH target_categories AS (
-    SELECT c.id AS category_id, c.app_variant_id
+    SELECT c.id AS category_id
     FROM categories c
-    JOIN app_variants v ON v.id = c.app_variant_id
-    WHERE v.code IN ('forago-sk', 'forago-cz')
-      AND c.slug = :'category_slug'
+    WHERE c.slug = :'category_slug'
       AND c.parent_category_id IS NULL
 ), creator AS (
     SELECT id AS user_id
@@ -117,7 +109,6 @@ WITH target_categories AS (
     LIMIT 1
 )
 INSERT INTO category_items (
-    app_variant_id,
     category_id,
     canonical_key,
     created_by_user_id,
@@ -128,7 +119,6 @@ INSERT INTO category_items (
     image_url
 )
 SELECT
-    tc.app_variant_id,
     tc.category_id,
     ic.canonical_key,
     cr.user_id,
@@ -152,12 +142,10 @@ WITH item_map AS (
     SELECT ci.id AS item_id, ic.slovensky, ic.cesky, ic.latinsky
     FROM category_items ci
     JOIN categories c ON c.id = ci.category_id
-    JOIN app_variants v ON v.id = ci.app_variant_id
     JOIN tmp_items_clean ic ON ic.canonical_key = ci.canonical_key
     WHERE ci.owner_type = 'admin'
       AND c.slug = :'category_slug'
       AND c.parent_category_id IS NULL
-      AND v.code IN ('forago-sk', 'forago-cz')
 )
 INSERT INTO category_item_translations (item_id, language_code, title, description_text)
 SELECT item_id, 'sk', slovensky, 'Latinsky: ' || latinsky FROM item_map
@@ -168,19 +156,16 @@ DO UPDATE SET
     title = EXCLUDED.title,
     description_text = EXCLUDED.description_text;
 
--- Summary: rows read, rows imported, items now present in the category per variant.
+-- Summary: rows read, rows imported, items now present in the category.
 SELECT
     (SELECT COUNT(*) FROM tmp_items_raw) AS csv_rows,
     (SELECT COUNT(*) FROM tmp_items_clean) AS imported_unique_rows;
 
-SELECT v.code AS variant, COUNT(*) AS items_in_category
+SELECT COUNT(*) AS items_in_category
 FROM category_items ci
 JOIN categories c ON c.id = ci.category_id
-JOIN app_variants v ON v.id = ci.app_variant_id
 WHERE c.slug = :'category_slug'
   AND c.parent_category_id IS NULL
-  AND ci.visibility_state = 'visible'
-GROUP BY v.code
-ORDER BY v.code;
+  AND ci.visibility_state = 'visible';
 
 COMMIT;

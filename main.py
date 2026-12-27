@@ -47,7 +47,7 @@ from queries import (
     delete_find as db_delete_find,
     ensure_user_profile,
     get_user_profile,
-    get_user_active_variant,
+    user_has_role,
     list_top_categories,
     list_category_items,
     create_category_item,
@@ -375,18 +375,6 @@ class UpdateUserProfileRequest(BaseModel):
         return v
 
 
-class ActiveVariantResponse(BaseModel):
-    id: str
-    code: str
-    displayName: str
-    defaultLanguageCode: str
-    defaultMapCenterLat: float
-    defaultMapCenterLng: float
-    defaultMapZoom: float
-    topmenuIconSet: Dict[str, Any] = Field(default_factory=dict)
-    themeTokens: Dict[str, Any] = Field(default_factory=dict)
-
-
 class TopCategoryResponse(BaseModel):
     id: str
     slug: str
@@ -575,7 +563,6 @@ def _validate_category_item_ids(item_id: Optional[str], tag_item_ids: Optional[L
 async def _resolve_tag_item_contexts(
     *,
     user_id: str,
-    app_variant_id: str,
     language_code: str,
     tag_item_ids: List[str],
 ) -> List[Dict[str, Any]]:
@@ -585,7 +572,6 @@ async def _resolve_tag_item_contexts(
     for tag_item_id in tag_item_ids:
         item_context = await resolve_item_context(
             user_id=user_id,
-            app_variant_id=app_variant_id,
             item_id=tag_item_id,
             language_code=language_code,
         )
@@ -772,12 +758,10 @@ async def auth_me(current_user: AuthUser = Depends(get_current_user)):
 
 
 async def _user_profile_response(profile: dict, user_id: str) -> UserProfileResponse:
-    active_variant = await get_user_active_variant(user_id)
     return UserProfileResponse(
         **{
             **profile,
-            "isAdmin": active_variant is not None
-            and active_variant.get("role") == "admin",
+            "isAdmin": await user_has_role(user_id, "admin"),
         }
     )
 
@@ -900,13 +884,9 @@ def _raise_message_error(error: MessageError) -> None:
     ) from error
 
 
-async def _message_variant(current_user: AuthUser) -> dict:
+def _require_message_database() -> None:
     if settings.data_source_mode != "db":
         raise HTTPException(status_code=503, detail="Messaging requires database mode")
-    variant = await get_user_active_variant(current_user.user_id)
-    if variant is None:
-        raise HTTPException(status_code=404, detail="No active variant found for user")
-    return variant
 
 
 @app.get(
@@ -916,10 +896,9 @@ async def _message_variant(current_user: AuthUser) -> dict:
 async def get_message_conversations(
     current_user: AuthUser = Depends(get_current_user),
 ):
-    variant = await _message_variant(current_user)
+    _require_message_database()
     return await list_message_conversations(
         user_id=current_user.user_id,
-        app_variant_id=variant["id"],
     )
 
 
@@ -930,10 +909,9 @@ async def get_message_conversations(
 async def get_message_unread_count_route(
     current_user: AuthUser = Depends(get_current_user),
 ):
-    variant = await _message_variant(current_user)
+    _require_message_database()
     count = await get_message_unread_count(
         user_id=current_user.user_id,
-        app_variant_id=variant["id"],
     )
     return MessageUnreadCountResponse(unreadCount=count)
 
@@ -946,10 +924,9 @@ async def get_message_recipients(
     q: str = Query(min_length=2, max_length=40),
     current_user: AuthUser = Depends(get_current_user),
 ):
-    variant = await _message_variant(current_user)
+    _require_message_database()
     recipients = await search_message_recipients(
         user_id=current_user.user_id,
-        app_variant_id=variant["id"],
         search_query=q,
     )
     return [MessageRecipientResponse(**recipient) for recipient in recipients]
@@ -963,12 +940,11 @@ async def get_admin_message_recipients(
     q: str = Query(min_length=2, max_length=40),
     current_user: AuthUser = Depends(get_current_user),
 ):
-    variant = await _message_variant(current_user)
-    if variant.get("role") != "admin":
+    _require_message_database()
+    if not await user_has_role(current_user.user_id, "admin"):
         raise HTTPException(status_code=403, detail="message_admin_required")
     recipients = await search_message_recipients(
         user_id=current_user.user_id,
-        app_variant_id=variant["id"],
         search_query=q,
         admin_search=True,
     )
@@ -984,12 +960,11 @@ async def start_message_conversation(
     request: MessageStartRequest,
     current_user: AuthUser = Depends(get_current_user),
 ):
-    variant = await _message_variant(current_user)
+    _require_message_database()
     try:
         conversation_id = await create_message_conversation(
             user_id=current_user.user_id,
             recipient_user_id=str(request.recipientUserId),
-            app_variant_id=variant["id"],
             text=request.text,
             conversation_type="direct",
         )
@@ -1007,14 +982,13 @@ async def start_admin_message_conversation(
     request: MessageStartRequest,
     current_user: AuthUser = Depends(get_current_user),
 ):
-    variant = await _message_variant(current_user)
-    if variant.get("role") != "admin":
+    _require_message_database()
+    if not await user_has_role(current_user.user_id, "admin"):
         raise HTTPException(status_code=403, detail="message_admin_required")
     try:
         conversation_id = await create_message_conversation(
             user_id=current_user.user_id,
             recipient_user_id=str(request.recipientUserId),
-            app_variant_id=variant["id"],
             text=request.text,
             conversation_type="admin",
         )
@@ -1033,18 +1007,16 @@ async def get_conversation_messages_route(
     current_user: AuthUser = Depends(get_current_user),
 ):
     _validate_uuid_path(conversation_id)
-    variant = await _message_variant(current_user)
+    _require_message_database()
     try:
         messages = await list_conversation_messages(
             conversation_id=conversation_id,
             user_id=current_user.user_id,
-            app_variant_id=variant["id"],
             limit=limit,
         )
         if not await mark_conversation_read(
             conversation_id=conversation_id,
             user_id=current_user.user_id,
-            app_variant_id=variant["id"],
         ):
             raise HTTPException(status_code=404, detail="Message conversation not found")
         return [MessageResponse(**message) for message in messages]
@@ -1063,12 +1035,11 @@ async def post_conversation_message(
     current_user: AuthUser = Depends(get_current_user),
 ):
     _validate_uuid_path(conversation_id)
-    variant = await _message_variant(current_user)
+    _require_message_database()
     try:
         message = await send_message(
             conversation_id=conversation_id,
             user_id=current_user.user_id,
-            app_variant_id=variant["id"],
             text=request.text,
         )
         return MessageResponse(**message)
@@ -1083,10 +1054,9 @@ async def post_conversation_message(
 async def get_blocked_message_users(
     current_user: AuthUser = Depends(get_current_user),
 ):
-    variant = await _message_variant(current_user)
+    _require_message_database()
     users = await list_blocked_message_users(
         blocker_user_id=current_user.user_id,
-        app_variant_id=variant["id"],
     )
     return [BlockedMessageUserResponse(**user) for user in users]
 
@@ -1097,12 +1067,11 @@ async def put_message_block(
     current_user: AuthUser = Depends(get_current_user),
 ):
     _validate_uuid_path(blocked_user_id)
-    variant = await _message_variant(current_user)
+    _require_message_database()
     try:
         await block_message_user(
             blocker_user_id=current_user.user_id,
             blocked_user_id=blocked_user_id,
-            app_variant_id=variant["id"],
         )
         return Response(status_code=204)
     except MessageError as error:
@@ -1115,11 +1084,10 @@ async def delete_message_block(
     current_user: AuthUser = Depends(get_current_user),
 ):
     _validate_uuid_path(blocked_user_id)
-    variant = await _message_variant(current_user)
+    _require_message_database()
     await unblock_message_user(
         blocker_user_id=current_user.user_id,
         blocked_user_id=blocked_user_id,
-        app_variant_id=variant["id"],
     )
     return Response(status_code=204)
 
@@ -1145,45 +1113,9 @@ async def version_info():
     }
 
 
-@app.get("/api/variants/active", response_model=ActiveVariantResponse)
-async def get_active_variant(current_user: AuthUser = Depends(get_current_user)):
-    """Return active/default variant context for authenticated user."""
-    try:
-        if settings.data_source_mode != "db":
-            return ActiveVariantResponse(
-                id="mock-variant-sk",
-                code="forago-sk",
-                displayName="ForaGo SK",
-                defaultLanguageCode="sk",
-                defaultMapCenterLat=48.1486,
-                defaultMapCenterLng=17.1077,
-                defaultMapZoom=11.0,
-                topmenuIconSet={
-                    "topCategories": [
-                        {"slug": "mushrooms", "iconKey": "mushroom"},
-                        {"slug": "herbs", "iconKey": "leaf"},
-                        {"slug": "birds", "iconKey": "bird"},
-                        {"slug": "fish", "iconKey": "fish"},
-                        {"slug": "wildlife", "iconKey": "wildlife"},
-                        {"slug": "insects", "iconKey": "insect"},
-                    ]
-                },
-                themeTokens={"primaryColor": "#2D6A4F", "radiusScale": 1.0},
-            )
-
-        variant = await get_user_active_variant(current_user.user_id)
-        if variant is None:
-            raise HTTPException(status_code=404, detail="No active variant found for user")
-        return ActiveVariantResponse(**variant)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to load active variant: {str(e)}")
-
-
 @app.get("/api/categories/top", response_model=List[TopCategoryResponse])
 async def get_top_categories(current_user: AuthUser = Depends(get_current_user)):
-    """Return top-level categories for active user variant."""
+    """Return localized top-level categories."""
     try:
         if settings.data_source_mode != "db":
             return [
@@ -1195,13 +1127,9 @@ async def get_top_categories(current_user: AuthUser = Depends(get_current_user))
                 TopCategoryResponse(id="mock-insects", slug="insects", iconKey="insect", label="Hmyz", sortOrder=60),
             ]
 
-        variant = await get_user_active_variant(current_user.user_id)
-        if variant is None:
-            raise HTTPException(status_code=404, detail="No active variant found for user")
-
         profile = await get_user_profile(current_user.user_id)
-        language_code = (profile or {}).get("languageCode") or variant["defaultLanguageCode"]
-        rows = await list_top_categories(variant["id"], language_code)
+        language_code = (profile or {}).get("languageCode") or "sk"
+        rows = await list_top_categories(language_code)
         return [TopCategoryResponse(**row) for row in rows]
     except HTTPException:
         raise
@@ -1227,16 +1155,11 @@ async def get_category_items(
         if settings.data_source_mode != "db":
             return []
 
-        variant = await get_user_active_variant(current_user.user_id)
-        if variant is None:
-            raise HTTPException(status_code=404, detail="No active variant found for user")
-
         profile = await get_user_profile(current_user.user_id)
-        language_code = (profile or {}).get("languageCode") or variant["defaultLanguageCode"]
+        language_code = (profile or {}).get("languageCode") or "sk"
 
         rows = await list_category_items(
             user_id=current_user.user_id,
-            app_variant_id=variant["id"],
             language_code=language_code,
             top_category_slug=topCategorySlug,
             q=q,
@@ -1255,22 +1178,17 @@ async def post_category_item(
     request: CreateCategoryItemRequest,
     current_user: AuthUser = Depends(get_current_user),
 ):
-    """Create user-owned category item for active variant and return normalized item payload."""
+    """Create a user-owned category item and return its localized payload."""
     try:
         if settings.data_source_mode != "db":
             raise HTTPException(status_code=501, detail="category_item_error_create_unavailable_mock")
 
-        variant = await get_user_active_variant(current_user.user_id)
-        if variant is None:
-            raise HTTPException(status_code=404, detail="No active variant found for user")
-
         profile = await get_user_profile(current_user.user_id)
-        language_code = (profile or {}).get("languageCode") or variant["defaultLanguageCode"]
+        language_code = (profile or {}).get("languageCode") or "sk"
         category_slug = request.categorySlug or request.topCategorySlug
 
         row = await create_category_item(
             user_id=current_user.user_id,
-            app_variant_id=variant["id"],
             language_code=language_code,
             top_category_slug=request.topCategorySlug,
             category_slug=category_slug,
@@ -1676,17 +1594,12 @@ async def create_find(
             if not tag_item_ids and not is_group_member:
                 raise HTTPException(status_code=400, detail="At least one tag item is required. Use the 'unknown' item when needed.")
 
-            variant = await get_user_active_variant(effective_user_id)
-            if variant is None:
-                raise HTTPException(status_code=404, detail="No active variant found for user")
-
             item_contexts: List[Dict[str, Any]] = []
             if tag_item_ids:
                 profile = await get_user_profile(effective_user_id)
-                language_code = (profile or {}).get("languageCode") or variant["defaultLanguageCode"]
+                language_code = (profile or {}).get("languageCode") or "sk"
                 item_contexts = await _resolve_tag_item_contexts(
                     user_id=effective_user_id,
-                    app_variant_id=variant["id"],
                     language_code=language_code,
                     tag_item_ids=tag_item_ids,
                 )
@@ -1700,7 +1613,7 @@ async def create_find(
                 derived_category_ids = [context["categoryId"] for context in item_contexts]
                 category_slugs = _category_slugs_from_paths(request.categoryPaths)
                 explicit_category_ids = await resolve_category_ids(
-                    variant["id"], category_slugs,
+                    category_slugs,
                 )
                 if len(explicit_category_ids) != len(category_slugs):
                     raise HTTPException(status_code=400, detail="Invalid category path")
@@ -1709,7 +1622,6 @@ async def create_find(
             try:
                 result_data = await insert_find(
                     user_id=effective_user_id,
-                    app_variant_id=variant["id"],
                     date=request.date,
                     title=request.title,
                     description=request.description,
@@ -2135,8 +2047,7 @@ async def update_find(
             item_context = None
             find_item_id = None
             tag_item_ids = None
-            # Category paths are validated against the active app variant;
-            # tag-derived categories are retained for older clients.
+            # Tag-derived categories are retained for older clients.
             category_ids = None
 
             if (
@@ -2144,11 +2055,8 @@ async def update_find(
                 or request.tagItemIds is not None
                 or request.categoryPaths is not None
             ):
-                variant = await get_user_active_variant(current_user.user_id)
-                if variant is None:
-                    raise HTTPException(status_code=404, detail="No active variant found for user")
                 profile = await get_user_profile(current_user.user_id)
-                language_code = (profile or {}).get("languageCode") or variant["defaultLanguageCode"]
+                language_code = (profile or {}).get("languageCode") or "sk"
                 item_contexts = []
                 if request.itemId is not None or request.tagItemIds is not None:
                     tag_item_ids = _normalize_tag_item_ids(request.tagItemIds, request.itemId)
@@ -2156,7 +2064,6 @@ async def update_find(
                         raise HTTPException(status_code=400, detail="At least one tag item is required when updating item tags")
                     item_contexts = await _resolve_tag_item_contexts(
                         user_id=current_user.user_id,
-                        app_variant_id=variant["id"],
                         language_code=language_code,
                         tag_item_ids=tag_item_ids,
                     )
@@ -2165,7 +2072,7 @@ async def update_find(
                 derived_category_ids = [context["categoryId"] for context in item_contexts]
                 category_slugs = _category_slugs_from_paths(request.categoryPaths)
                 explicit_category_ids = await resolve_category_ids(
-                    variant["id"], category_slugs,
+                    category_slugs,
                 )
                 if len(explicit_category_ids) != len(category_slugs):
                     raise HTTPException(status_code=400, detail="Invalid category path")

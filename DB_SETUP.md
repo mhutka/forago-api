@@ -11,6 +11,12 @@ python main.py
 
 ## Switch to Database Mode
 
+The database now uses one global app dataset. On an existing development
+database, migration `027_remove_app_variants.sql` runs after migrations 001-026.
+It keeps the `forago-sk` taxonomy and role assignments, removes other
+variant-scoped data, and replaces variant memberships with global `user_roles`.
+Language-specific category and item labels remain in their translation tables.
+
 Category items are unique per category and creator for user-owned items; admin
 items have a separate unique key per category. Apply migration
 `023_scope_category_item_uniqueness.sql` before deploying the matching backend
@@ -233,13 +239,11 @@ Run in `psql`:
 Post-import checks:
 
 ```sql
-SELECT v.code, COUNT(*) AS item_count
+SELECT c.slug, COUNT(*) AS item_count
 FROM category_items ci
 JOIN categories c ON c.id = ci.category_id
-JOIN app_variants v ON v.id = ci.app_variant_id
 WHERE c.slug = 'mushrooms'
-GROUP BY v.code
-ORDER BY v.code;
+GROUP BY c.slug;
 
 SELECT language_code, COUNT(*) AS translation_count
 FROM category_item_translations cit

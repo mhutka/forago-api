@@ -1,7 +1,8 @@
 # ForaGo DB Datamodel (Current State)
 
 This document describes the current, implemented PostgreSQL datamodel based on
-migrations 001-026, including `026_create_messages.sql`.
+migrations 001-027, including the single-dataset schema from
+`027_remove_app_variants.sql`.
 
 ## 1) Entity Relationship Overview
 
@@ -154,19 +155,28 @@ Recommended next migration(s):
 
 ## 8) Messaging
 
-The messaging system is scoped to an app variant and uses three tables:
+The messaging system is global and uses three tables:
 
 - `message_conversations` stores a normalized participant pair, the `direct` or
   `admin` conversation type, the admin who initiated admin conversations, and
   each participant's read cursor.
 - `messages` stores sender identity/role, text (1-2,000 characters), and its
   creation timestamp. Deleting a conversation cascades to its messages.
-- `user_message_blocks` stores directional user blocks per app variant.
+- `user_message_blocks` stores directional user blocks.
 
-Direct conversations are unique per participant pair and variant. Admin
-conversations are unique per pair, variant, and initiating admin. Either-side
-blocking prevents further direct messages; admin conversations intentionally
-bypass blocks. Admin search and send permissions are checked against the
-authenticated user's active server-side membership role, not a client flag.
-The API uses authenticated requests and the database tables have RLS enabled
-without client policies; access is through the backend.
+Direct conversations are unique per participant pair. Admin conversations are
+unique per pair and initiating admin. Either-side blocking prevents further
+direct messages; admin conversations intentionally bypass blocks. Admin
+permissions are checked against the authenticated user's global role assignment
+in `user_roles`, not a client flag. The API uses authenticated requests and the
+database tables have RLS enabled without client policies; access is through the
+backend.
+
+## 9) Global roles and localized taxonomy
+
+- `user_roles` assigns global `member`, `moderator`, or `admin` roles to an
+  authenticated user. It is separate from `profiles.account_tier`; subscription
+  plans and entitlements are not modeled yet.
+- Categories and category items are global. Their labels and item names remain
+  localized through `category_translations` and `category_item_translations`,
+  selected using the user's profile language.
