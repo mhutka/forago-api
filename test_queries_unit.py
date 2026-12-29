@@ -90,6 +90,25 @@ def test_apply_find_filters_adds_fulltext_search_across_find_metadata():
     assert params == ["porcini forest", "porcini forest"]
 
 
+def test_apply_find_filters_can_restrict_to_identification_help_requests():
+    query, params = _apply_find_filters(
+        query="SELECT * FROM finds WHERE allow_public = TRUE",
+        params=[],
+        cluster=None,
+        category=None,
+        from_date=None,
+        to_date=None,
+        period=None,
+        periods=None,
+        top_category_slug=None,
+        item_id=None,
+        identification_help_requested=True,
+    )
+
+    assert "identification_help_requested = TRUE" in query
+    assert params == []
+
+
 def test_search_ignores_diacritics_in_params_and_sql():
     query, params = _apply_find_filters(
         query="SELECT * FROM finds WHERE allow_public = TRUE",
@@ -141,9 +160,11 @@ def test_build_find_record_includes_location_only_when_requested():
         "description": "desc",
         "cluster_hash": "48.14_17.11",
         "period": "JAN_1",
+        "identification_help_requested": True,
         "latitude": 48.14,
         "longitude": 17.11,
         "find_item_id": "00000000-0000-0000-0000-000000000123",
+        "group_id": "group-1",
     }
 
     with_location = _build_find_record(
@@ -156,6 +177,7 @@ def test_build_find_record_includes_location_only_when_requested():
         category_slugs_by_find_id={"a": ["mushrooms"]},
         item_titles_by_id={"00000000-0000-0000-0000-000000000123": "Hríb smrekový"},
         include_location=True,
+        group_identification_help_by_group_id={"group-1": True},
     )
     without_location = _build_find_record(
         row=row,
@@ -177,6 +199,9 @@ def test_build_find_record_includes_location_only_when_requested():
     assert with_location["tagItemIds"] == ["00000000-0000-0000-0000-000000000123"]
     assert with_location["itemLabel"] == "Hríb smrekový"
     assert with_location["itemLabels"] == ["Hríb smrekový"]
+    assert with_location["identificationHelpRequested"] is True
+    assert with_location["groupHasIdentificationHelpRequested"] is True
+    assert without_location["identificationHelpRequested"] is True
     assert "location" not in without_location
 
 

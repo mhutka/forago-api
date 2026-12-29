@@ -65,6 +65,34 @@ def test_create_find_rejects_invalid_period():
     assert response.status_code == 422
 
 
+def test_create_and_update_can_set_or_clear_identification_help_request():
+    response = client.post(
+        "/api/finds",
+        headers=auth_headers(),
+        json={
+            "date": "2026-03-25T10:00:00Z",
+            "categoryPaths": [["mushrooms"]],
+            "description": "Help identify this find",
+            "location": {"latitude": 48.14, "longitude": 17.11},
+            "clusterHash": "48.14_17.11",
+            "identificationHelpRequested": True,
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    record = response.json()
+    assert record["identificationHelpRequested"] is True
+
+    updated = client.put(
+        f"/api/finds/{record['id']}",
+        headers=auth_headers(),
+        json={"identificationHelpRequested": False},
+    )
+
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["identificationHelpRequested"] is False
+
+
 def test_private_endpoint_requires_authentication():
     response = client.get("/api/finds/private")
     assert response.status_code == 401

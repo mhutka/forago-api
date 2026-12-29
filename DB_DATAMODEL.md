@@ -1,7 +1,7 @@
 # ForaGo DB Datamodel (Current State)
 
-This document describes the current, implemented PostgreSQL datamodel based on
-migrations 001-027, including the single-dataset schema from
+this document describes the current, implemented PostgreSQL datamodel based on
+migrations 001-028, including the single-dataset schema from
 `027_remove_app_variants.sql`.
 
 ## 1) Entity Relationship Overview
@@ -30,6 +30,7 @@ Columns:
 - category_paths: JSONB, NOT NULL, default []
 - period: VARCHAR(5), nullable, CHECK IN ('JAN_1','JAN_2','FEB_1','FEB_2','MAR_1','MAR_2','APR_1','APR_2','MAY_1','MAY_2','JUN_1','JUN_2','JUL_1','JUL_2','AUG_1','AUG_2','SEP_1','SEP_2','OCT_1','OCT_2','NOV_1','NOV_2','DEC_1','DEC_2')
 - allow_public: BOOLEAN, NOT NULL, default TRUE
+- identification_help_requested: BOOLEAN, NOT NULL, default FALSE
 - created_at: TIMESTAMPTZ, NOT NULL, default now()
 - updated_at: TIMESTAMPTZ, NOT NULL, default now()
 
@@ -40,6 +41,7 @@ Indexes:
 - idx_finds_user_id_cluster on (user_id, cluster_hash)
 - idx_finds_period on (period)
 - idx_finds_allow_public on (allow_public)
+- idx_finds_identification_help_date on (date DESC), partial for help requests
 
 Period field notes:
 - Represents which half-month a find was recorded in
@@ -53,6 +55,11 @@ Allow_public field notes:
 - Default TRUE so records are public by default
 - Setting to FALSE hides from GET /api/finds/public and /nearby but still visible in /private for the owner
 - Intended for future UI: toggle per record by the user
+
+Identification help field notes:
+- Indicates that this individual find is requesting help with identification.
+- Group members keep their own value; it is not inherited from the group anchor.
+- Public and private find filters can restrict results to flagged finds.
 
 
 ### find_images

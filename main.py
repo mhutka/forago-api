@@ -275,6 +275,8 @@ class PublicFindRecord(BaseModel):
     likeCount: int = 0
     likedByMe: bool = False
     misidentificationCount: int = 0
+    identificationHelpRequested: bool = False
+    groupHasIdentificationHelpRequested: bool = False
     groupId: Optional[str] = None
     groupSeq: Optional[int] = None
     groupCount: int = 1
@@ -464,6 +466,7 @@ class CreateFindRequest(BaseModel):
     itemId: Optional[str] = None
     tagItemIds: Optional[List[str]] = None
     period: Optional[str] = None
+    identificationHelpRequested: bool = False
 
     @field_validator('id', 'groupId', 'groupAnchorId')
     @classmethod
@@ -502,6 +505,7 @@ class UpdateFindRequest(BaseModel):
     itemId: Optional[str] = None
     tagItemIds: Optional[List[str]] = None
     period: Optional[str] = None
+    identificationHelpRequested: Optional[bool] = None
 
     @field_validator('period')
     @classmethod
@@ -1311,6 +1315,7 @@ async def get_public_finds(
     period: Optional[str] = None,
     periods: Optional[List[str]] = Query(default=None),
     q: Optional[str] = None,
+    identificationHelpRequested: bool = False,
     current_user: Optional[AuthUser] = Depends(get_optional_current_user),
 ):
     """
@@ -1334,6 +1339,7 @@ async def get_public_finds(
                 periods=periods,
                 search_query=search_query,
                 current_user_id=current_user.user_id if current_user else None,
+                identification_help_requested=identificationHelpRequested,
             )
             return [PublicFindRecord(**r) for r in results_data]
         else:
@@ -1351,6 +1357,9 @@ async def get_public_finds(
 
             if period or periods:
                 results = [f for f in results if _matches_period_filter(f, period, periods)]
+
+            if identificationHelpRequested:
+                results = [f for f in results if f.identificationHelpRequested]
 
             if search_query:
                 needle = strip_diacritics(search_query)
@@ -1382,6 +1391,7 @@ async def get_finds_nearby(
     period: Optional[str] = None,
     periods: Optional[List[str]] = Query(default=None),
     q: Optional[str] = None,
+    identificationHelpRequested: bool = False,
     current_user: Optional[AuthUser] = Depends(get_optional_current_user),
 ):
     """Get finds near a specific cluster"""
@@ -1402,6 +1412,7 @@ async def get_finds_nearby(
                 periods=periods,
                 search_query=search_query,
                 current_user_id=current_user.user_id if current_user else None,
+                identification_help_requested=identificationHelpRequested,
             )
             return [PublicFindRecord(**r) for r in results_data]
         else:
@@ -1420,6 +1431,9 @@ async def get_finds_nearby(
 
             if period or periods:
                 results = [f for f in results if _matches_period_filter(f, period, periods)]
+
+            if identificationHelpRequested:
+                results = [f for f in results if f.identificationHelpRequested]
 
             if search_query:
                 needle = strip_diacritics(search_query)
@@ -1451,6 +1465,7 @@ async def get_private_finds(
     period: Optional[str] = None,
     periods: Optional[List[str]] = Query(default=None),
     q: Optional[str] = None,
+    identificationHelpRequested: bool = False,
     current_user: AuthUser = Depends(get_current_user),
 ):
     """
@@ -1476,6 +1491,7 @@ async def get_private_finds(
                 period=period,
                 periods=periods,
                 search_query=search_query,
+                identification_help_requested=identificationHelpRequested,
             )
             return [PrivateFindRecord(**r) for r in results_data]
         else:
@@ -1495,6 +1511,9 @@ async def get_private_finds(
 
             if period or periods:
                 results = [f for f in results if _matches_period_filter(f, period, periods)]
+
+            if identificationHelpRequested:
+                results = [f for f in results if f.identificationHelpRequested]
 
             if search_query:
                 needle = strip_diacritics(search_query)
@@ -1638,6 +1657,7 @@ async def create_find(
                     start_group=request.startGroup,
                     group_seq=request.groupSeq,
                     captured_at=request.capturedAt,
+                    identification_help_requested=request.identificationHelpRequested,
                 )
             except FindGroupError as exc:
                 raise _find_group_http_error(exc)
@@ -1658,6 +1678,7 @@ async def create_find(
                 itemId=request.itemId,
                 tagItemIds=_normalize_tag_item_ids(request.tagItemIds, request.itemId),
                 period=request.period,
+                identificationHelpRequested=request.identificationHelpRequested,
             )
             MOCK_FINDS[new_find.id] = new_find
             return new_find
@@ -2090,6 +2111,7 @@ async def update_find(
                 period=request.period,
                 find_item_id=find_item_id,
                 tag_item_ids=tag_item_ids,
+                identification_help_requested=request.identificationHelpRequested,
             )
             if result is None:
                 raise HTTPException(status_code=404, detail="Find not found")
@@ -2110,6 +2132,7 @@ async def update_find(
                     "itemId": request.itemId,
                     "tagItemIds": _normalize_tag_item_ids(request.tagItemIds, request.itemId) if request.itemId is not None or request.tagItemIds is not None else existing.tagItemIds,
                     "period": request.period,
+                    "identificationHelpRequested": request.identificationHelpRequested,
                 }.items() if v is not None
             })
             MOCK_FINDS[find_id] = updated

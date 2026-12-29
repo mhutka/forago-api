@@ -53,11 +53,11 @@ _GROUP_COLUMNS = "group_id, group_seq, captured_at"
 # Public queries intentionally never select the exact coordinates.
 _PUBLIC_FIND_COLUMNS = (
     "id, user_id, date, title, description, cluster_hash, period, "
-    f"find_item_id, created_at, {_GROUP_COLUMNS}"
+    f"find_item_id, identification_help_requested, created_at, {_GROUP_COLUMNS}"
 )
 _PRIVATE_FIND_COLUMNS = (
     "id, user_id, date, title, description, cluster_hash, latitude, longitude, "
-    f"period, find_item_id, created_at, {_GROUP_COLUMNS}"
+    f"period, find_item_id, identification_help_requested, created_at, {_GROUP_COLUMNS}"
 )
 
 
@@ -326,6 +326,24 @@ async def _fetch_group_counts(conn: Any, rows: List[Any]) -> Dict[str, int]:
     return {str(r["group_id"]): r["member_count"] for r in count_rows}
 
 
+async def _fetch_group_identification_help(
+    conn: Any, rows: List[Any]
+) -> Dict[str, bool]:
+    group_ids = list(
+        {row["group_id"] for row in rows if row.get("group_id") is not None}
+    )
+    if not group_ids:
+        return {}
+
+    help_rows = await conn.fetch(
+        "SELECT group_id, BOOL_OR(identification_help_requested) AS has_request "
+        "FROM finds WHERE group_id = ANY($1::uuid[]) AND deleted = FALSE "
+        "GROUP BY group_id",
+        group_ids,
+    )
+    return {str(row["group_id"]): row["has_request"] for row in help_rows}
+
+
 async def _collapse_groups_to_main(
     conn: Any,
     rows: List[Any],
@@ -371,6 +389,7 @@ def _apply_find_filters(
     item_id: Optional[str],
     tag_item_ids: Optional[List[str]] = None,
     search_query: Optional[str] = None,
+    identification_help_requested: bool = False,
 ) -> Tuple[str, List[Any]]:
     """Apply common filters used by public/private find queries."""
     if cluster:
@@ -384,6 +403,9 @@ def _apply_find_filters(
     if to_date:
         query += f" AND date <= ${len(params) + 1}"
         params.append(to_date)
+
+    if identification_help_requested:
+        query += " AND identification_help_requested = TRUE"
 
     if category:
         segments = [seg for seg in category.split("/") if seg]
@@ -473,6 +495,7 @@ def _build_find_record(
     include_location: bool,
     like_data_by_find_id: Optional[Dict[str, Dict[str, Any]]] = None,
     group_counts_by_group_id: Optional[Dict[str, int]] = None,
+    group_identification_help_by_group_id: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, Any]:
     """Build API record payload from a DB row."""
     category_slugs = category_slugs_by_find_id.get(fid, [])
@@ -492,6 +515,14 @@ def _build_find_record(
         "clusterHash": row["cluster_hash"],
         "categoryPaths": [[slug] for slug in category_slugs],
         "period": row["period"],
+        "identificationHelpRequested": row.get(
+            "identification_help_requested", False
+        ),
+        "groupHasIdentificationHelpRequested": (
+            (group_identification_help_by_group_id or {}).get(group_id, False)
+            if group_id
+            else False
+        ),
         "topCategorySlug": category_slugs[0] if len(category_slugs) == 1 else None,
         "itemId": item_id,
         "tagItemIds": tag_item_ids,
@@ -533,6 +564,7 @@ async def query_public_finds(
     search_query: Optional[str] = None,
     current_user_id: Optional[str] = None,
     find_id: Optional[str] = None,
+    identification_help_requested: bool = False,
 ) -> List[dict]:
     """Query public finds with shared filters."""
     conn = await get_db_connection()
@@ -559,6 +591,7 @@ async def query_public_finds(
             item_id=item_id,
             tag_item_ids=tag_item_ids,
             search_query=search_query,
+            identification_help_requested=identification_help_requested,
         )
 
         query += " ORDER BY date DESC"
@@ -572,6 +605,11 @@ async def query_public_finds(
         find_uuids = [row["id"] for row in rows]
         owner_ids = [row["user_id"] for row in rows]
         group_counts = await _fetch_group_counts(conn, rows)
+        group_identification_help = (
+            await _fetch_group_identification_help(conn, rows)
+            if find_id is None
+            else {}
+        )
         images_by_id, comments_by_id = await _fetch_images_and_comments(conn, find_uuids)
         like_data_by_find_id = await _fetch_like_data(conn, find_uuids, current_user_id)
         tag_item_ids_by_find_id = await _fetch_find_tag_item_ids(conn, find_uuids)
@@ -598,6 +636,7 @@ async def query_public_finds(
                     include_location=False,
                     like_data_by_find_id=like_data_by_find_id,
                     group_counts_by_group_id=group_counts,
+                    group_identification_help_by_group_id=group_identification_help,
                 )
             )
 
@@ -618,6 +657,7 @@ async def query_private_finds(
     item_id: Optional[str] = None,
     tag_item_ids: Optional[List[str]] = None,
     search_query: Optional[str] = None,
+    identification_help_requested: bool = False,
 ) -> List[dict]:
     """Query private finds for a specific user with shared filters."""
     conn = await get_db_connection()
@@ -641,6 +681,7 @@ async def query_private_finds(
             item_id=item_id,
             tag_item_ids=tag_item_ids,
             search_query=search_query,
+            identification_help_requested=identification_help_requested,
         )
 
         query += " ORDER BY date DESC"
@@ -653,6 +694,9 @@ async def query_private_finds(
         find_uuids = [row["id"] for row in rows]
         owner_ids = [row["user_id"] for row in rows]
         group_counts = await _fetch_group_counts(conn, rows)
+        group_identification_help = await _fetch_group_identification_help(
+            conn, rows
+        )
         images_by_id, comments_by_id = await _fetch_images_and_comments(conn, find_uuids)
         like_data_by_find_id = await _fetch_like_data(conn, find_uuids, user_id)
         tag_item_ids_by_find_id = await _fetch_find_tag_item_ids(conn, find_uuids)
@@ -679,6 +723,7 @@ async def query_private_finds(
                     include_location=True,
                     like_data_by_find_id=like_data_by_find_id,
                     group_counts_by_group_id=group_counts,
+                    group_identification_help_by_group_id=group_identification_help,
                 )
             )
 
@@ -699,6 +744,7 @@ async def query_finds_nearby(
     tag_item_ids: Optional[List[str]] = None,
     search_query: Optional[str] = None,
     current_user_id: Optional[str] = None,
+    identification_help_requested: bool = False,
 ) -> List[dict]:
     """
     Query finds in a specific cluster (public view, no exact location)
@@ -715,6 +761,7 @@ async def query_finds_nearby(
         tag_item_ids=tag_item_ids,
         search_query=search_query,
         current_user_id=current_user_id,
+        identification_help_requested=identification_help_requested,
     )
 
 
@@ -736,6 +783,7 @@ async def insert_find(
     group_seq: Optional[int] = None,
     captured_at: Optional[datetime] = None,
     group_anchor_id: Optional[str] = None,
+    identification_help_requested: bool = False,
 ) -> dict:
     """Insert a new find record into database and return API payload.
 
@@ -753,11 +801,11 @@ async def insert_find(
             INSERT INTO finds (
                 id, user_id, date, title, description, cluster_hash,
                 latitude, longitude, period, find_item_id, group_id, group_seq, captured_at,
-                allow_public
+                allow_public, identification_help_requested
             )
             VALUES (
                 COALESCE($10::uuid, gen_random_uuid()), $1, $2, $3, $4, $5,
-                $6, $7, $8, $9::uuid, $11::uuid, $12, $13, $14
+                $6, $7, $8, $9::uuid, $11::uuid, $12, $13, $14, $15
             )
             RETURNING {_PRIVATE_FIND_COLUMNS}
         """
@@ -780,6 +828,7 @@ async def insert_find(
                     None,
                     captured_at,
                     True,
+                    identification_help_requested,
                 )
             except Exception as exc:
                 mapped = _unique_violation_error(exc)
@@ -872,6 +921,7 @@ async def insert_find(
                         group_seq,
                         captured_at,
                         main_row["allow_public"] if main_row is not None else True,
+                        identification_help_requested,
                     )
                     effective_tag_item_ids = tag_item_ids or ([find_item_id] if find_item_id else [])
                     if effective_tag_item_ids:
@@ -2159,6 +2209,7 @@ async def update_find(
     period: Optional[str] = None,
     find_item_id: Optional[str] = None,
     tag_item_ids: Optional[List[str]] = None,
+    identification_help_requested: Optional[bool] = None,
 ) -> Optional[dict]:
     """Update mutable fields of a find. Returns None if find does not exist.
 
@@ -2214,6 +2265,9 @@ async def update_find(
         if find_item_id is not None:
             params.append(find_item_id)
             set_parts.append(f"find_item_id = ${len(params)}::uuid")
+        if identification_help_requested is not None:
+            params.append(identification_help_requested)
+            set_parts.append(f"identification_help_requested = ${len(params)}")
 
         if not set_parts and tag_item_ids is None and category_ids is None:
             return await get_find_by_id(find_id, user_id)
