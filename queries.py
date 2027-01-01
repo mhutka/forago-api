@@ -2427,6 +2427,201 @@ async def user_has_role(user_id: str, role: str) -> bool:
         await release_db_connection(conn)
 
 
+async def create_moderation_report(
+    user_id: str, find_id: str, comment_id: Optional[str], reason: str,
+) -> bool:
+    conn = await get_db_connection()
+    try:
+        async with conn.transaction():
+            find = await conn.fetchrow(
+                "SELECT id FROM finds WHERE id = $1::uuid "
+                "AND allow_public = TRUE AND deleted = FALSE FOR UPDATE",
+                find_id,
+            )
+            if find is None:
+                return False
+            if comment_id is not None:
+                comment = await conn.fetchrow(
+                    "SELECT id FROM find_comments WHERE id = $1::uuid "
+                    "AND find_id = $2::uuid AND deleted = FALSE FOR UPDATE",
+                    comment_id, find_id,
+                )
+                if comment is None:
+                    return False
+            await conn.execute(
+                "INSERT INTO moderation_reports"
+                "(reporter_id, find_id, comment_id, reason) "
+                "VALUES($1::uuid, $2::uuid, $3::uuid, $4)",
+                user_id, find_id, comment_id, reason,
+            )
+            return True
+    finally:
+        await release_db_connection(conn)
+
+
+async def list_moderation_reports(status: str, limit: int, offset: int) -> List[dict]:
+    conn = await get_db_connection()
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT r.id, r.reporter_id, r.find_id, r.comment_id, r.reason,
+                   r.status, r.created_at, f.title, f.description,
+                   f.user_id AS find_author, f.latitude, f.longitude,
+                   c.text AS comment_text, c.user_id AS comment_author,
+                   EXISTS (SELECT 1 FROM moderation_hidden_content h
+                           WHERE h.restored_at IS NULL
+                           AND ((r.comment_id IS NULL AND h.find_id = r.find_id)
+                             OR h.comment_id = r.comment_id)) AS hidden
+            FROM moderation_reports r
+            JOIN finds f ON f.id = r.find_id
+            LEFT JOIN find_comments c ON c.id = r.comment_id
+            WHERE r.status = $1
+            ORDER BY r.created_at DESC, r.id DESC
+            LIMIT $2 OFFSET $3
+            """,
+            status, limit, offset,
+        )
+        images_by_find, _ = await _fetch_images_and_comments(
+            conn, [row["find_id"] for row in rows],
+        )
+        return [
+            {
+                "id": str(row["id"]), "reporterId": str(row["reporter_id"]),
+                "findId": str(row["find_id"]),
+                "commentId": str(row["comment_id"]) if row["comment_id"] else None,
+                "reason": row["reason"], "status": row["status"],
+                "createdAt": row["created_at"], "title": row["title"],
+                "description": row["description"],
+                "findAuthor": str(row["find_author"]),
+                "latitude": row["latitude"], "longitude": row["longitude"],
+                "commentText": row["comment_text"],
+                "commentAuthor": str(row["comment_author"]) if row["comment_author"] else None,
+                "hidden": row["hidden"],
+                "images": images_by_find.get(str(row["find_id"]), []),
+            }
+            for row in rows
+        ]
+    finally:
+        await release_db_connection(conn)
+
+
+async def moderate_content(
+    admin_id: str, kind: str, content_id: str, action: str, reason: str,
+) -> bool:
+    conn = await get_db_connection()
+    try:
+        async with conn.transaction():
+            if kind == "find":
+                row = await conn.fetchrow(
+                    "SELECT id, deleted FROM finds WHERE id = $1::uuid FOR UPDATE",
+                    content_id,
+                )
+            else:
+                row = await conn.fetchrow(
+                    "SELECT id, deleted FROM find_comments WHERE id = $1::uuid FOR UPDATE",
+                    content_id,
+                )
+            if row is None:
+                return False
+            hidden = await conn.fetchrow(
+                "SELECT id FROM moderation_hidden_content WHERE restored_at IS NULL "
+                "AND (($1 = 'find' AND find_id = $2::uuid) "
+                "OR ($1 = 'comment' AND comment_id = $2::uuid)) FOR UPDATE",
+                kind, content_id,
+            )
+            if action == "hide":
+                if row["deleted"] or hidden is not None:
+                    return False
+                if kind == "find":
+                    await conn.execute(
+                        "UPDATE finds SET deleted = TRUE, updated_at = now() WHERE id = $1::uuid",
+                        content_id,
+                    )
+                else:
+                    await conn.execute(
+                        "UPDATE find_comments SET deleted = TRUE, updated_at = now() WHERE id = $1::uuid",
+                        content_id,
+                    )
+                await conn.execute(
+                    "INSERT INTO moderation_hidden_content(find_id, comment_id) "
+                    "VALUES($1::uuid, $2::uuid)",
+                    content_id if kind == "find" else None,
+                    content_id if kind == "comment" else None,
+                )
+            else:
+                if hidden is None or not row["deleted"]:
+                    return False
+                if kind == "find":
+                    await conn.execute(
+                        "UPDATE finds SET deleted = FALSE, updated_at = now() WHERE id = $1::uuid",
+                        content_id,
+                    )
+                else:
+                    await conn.execute(
+                        "UPDATE find_comments SET deleted = FALSE, updated_at = now() WHERE id = $1::uuid",
+                        content_id,
+                    )
+                await conn.execute(
+                    "UPDATE moderation_hidden_content SET restored_at = now() WHERE id = $1",
+                    hidden["id"],
+                )
+            await conn.execute(
+                "INSERT INTO moderation_audit(admin_id, action, find_id, comment_id, reason) "
+                "VALUES($1::uuid, $2, $3::uuid, $4::uuid, $5)",
+                admin_id, action, content_id if kind == "find" else None,
+                content_id if kind == "comment" else None, reason,
+            )
+            return True
+    finally:
+        await release_db_connection(conn)
+
+
+async def resolve_moderation_report(admin_id: str, report_id: str, reason: str) -> bool:
+    conn = await get_db_connection()
+    try:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "UPDATE moderation_reports SET status = 'resolved', "
+                "resolved_at = now(), resolved_by = $1::uuid "
+                "WHERE id = $2::uuid AND status = 'open' RETURNING id",
+                admin_id, report_id,
+            )
+            if row is None:
+                return False
+            await conn.execute(
+                "INSERT INTO moderation_audit(admin_id, action, report_id, reason) "
+                "VALUES($1::uuid, 'resolve_report', $2::uuid, $3)",
+                admin_id, report_id, reason,
+            )
+            return True
+    finally:
+        await release_db_connection(conn)
+
+
+async def list_moderation_audit(limit: int, offset: int) -> List[dict]:
+    conn = await get_db_connection()
+    try:
+        rows = await conn.fetch(
+            "SELECT id, admin_id, action, find_id, comment_id, report_id, "
+            "reason, created_at FROM moderation_audit "
+            "ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2",
+            limit, offset,
+        )
+        return [
+            {
+                "id": str(row["id"]), "adminId": str(row["admin_id"]),
+                "action": row["action"],
+                "findId": str(row["find_id"]) if row["find_id"] else None,
+                "commentId": str(row["comment_id"]) if row["comment_id"] else None,
+                "reportId": str(row["report_id"]) if row["report_id"] else None,
+                "reason": row["reason"], "createdAt": row["created_at"],
+            }
+            for row in rows
+        ]
+    finally:
+        await release_db_connection(conn)
+
+
 async def list_top_categories(language_code: str) -> List[dict]:
     """List top-level categories with localized labels."""
     conn = await get_db_connection()

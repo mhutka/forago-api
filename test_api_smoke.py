@@ -110,6 +110,88 @@ def test_message_endpoints_require_authentication():
     ).status_code == 401
 
 
+def test_moderation_admin_endpoints_require_server_verified_role(monkeypatch):
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    monkeypatch.setattr(main, "user_has_role", AsyncMock(return_value=False))
+    load = AsyncMock()
+    audit = AsyncMock()
+    act = AsyncMock()
+    resolve = AsyncMock()
+    monkeypatch.setattr(main, "list_moderation_reports", load)
+    monkeypatch.setattr(main, "list_moderation_audit", audit)
+    monkeypatch.setattr(main, "moderate_content", act)
+    monkeypatch.setattr(main, "resolve_moderation_report", resolve)
+    item = "00000000-0000-0000-0000-000000000002"
+    assert client.get("/api/admin/reports").status_code == 401
+    assert client.get("/api/admin/reports", headers=auth_headers()).status_code == 403
+    assert client.get("/api/admin/audit", headers=auth_headers()).status_code == 403
+    assert client.post(
+        f"/api/admin/content/find/{item}/hide",
+        headers=auth_headers(), json={"reason": "reason"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/admin/reports/{item}/resolve",
+        headers=auth_headers(), json={"reason": "reason"},
+    ).status_code == 403
+    load.assert_not_awaited()
+    audit.assert_not_awaited()
+    act.assert_not_awaited()
+    resolve.assert_not_awaited()
+
+
+def test_reporting_and_moderation_contract(monkeypatch):
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    monkeypatch.setattr(main, "user_has_role", AsyncMock(return_value=True))
+    report = AsyncMock(return_value=True)
+    action = AsyncMock(return_value=True)
+    monkeypatch.setattr(main, "create_moderation_report", report)
+    monkeypatch.setattr(main, "moderate_content", action)
+    find_id = "00000000-0000-0000-0000-000000000002"
+    comment_id = "00000000-0000-0000-0000-000000000003"
+    response = client.post(
+        "/api/reports", headers=auth_headers(),
+        json={"findId": find_id, "commentId": comment_id, "reason": "  spam  "},
+    )
+    assert response.status_code == 201
+    report.assert_awaited_once_with(
+        "00000000-0000-0000-0000-000000000001", find_id, comment_id, "spam",
+    )
+    assert client.post(
+        f"/api/admin/content/comment/{comment_id}/hide",
+        headers=auth_headers(), json={"reason": " spam "},
+    ).status_code == 204
+    action.assert_awaited_once_with(
+        "00000000-0000-0000-0000-000000000001",
+        "comment", comment_id, "hide", "spam",
+    )
+    assert client.post(
+        "/api/reports", headers=auth_headers(),
+        json={"findId": find_id, "reason": "  "},
+    ).status_code == 422
+
+
+def test_admin_audit_response_is_role_protected_and_paginated(monkeypatch):
+    monkeypatch.setattr(main, "settings", SimpleNamespace(data_source_mode="db"))
+    monkeypatch.setattr(main, "user_has_role", AsyncMock(return_value=True))
+    audit = AsyncMock(return_value=[{
+        "id": "00000000-0000-0000-0000-000000000003",
+        "adminId": "00000000-0000-0000-0000-000000000001",
+        "action": "hide",
+        "findId": "00000000-0000-0000-0000-000000000002",
+        "commentId": None,
+        "reportId": None,
+        "reason": "spam",
+        "createdAt": "2027-01-01T10:00:00Z",
+    }])
+    monkeypatch.setattr(main, "list_moderation_audit", audit)
+    response = client.get(
+        "/api/admin/audit?limit=10&offset=2", headers=auth_headers(),
+    )
+    assert response.status_code == 200
+    assert response.json()[0]["action"] == "hide"
+    audit.assert_awaited_once_with(10, 2)
+
+
 def test_active_variant_endpoint_is_removed():
     assert client.get(
         "/api/variants/active",

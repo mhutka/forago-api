@@ -48,6 +48,11 @@ from queries import (
     ensure_user_profile,
     get_user_profile,
     user_has_role,
+    create_moderation_report,
+    list_moderation_reports,
+    moderate_content,
+    resolve_moderation_report,
+    list_moderation_audit,
     list_top_categories,
     list_category_items,
     create_category_item,
@@ -180,6 +185,53 @@ class CreateCommentRequest(BaseModel):
         if len(normalized) > 1000:
             raise ValueError("Comment text must be at most 1000 characters")
         return normalized
+
+
+class ModerationReasonRequest(BaseModel):
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        value = value.strip()
+        if not value or len(value) > 1000:
+            raise ValueError("Reason must contain 1 to 1000 characters")
+        return value
+
+
+class CreateModerationReportRequest(ModerationReasonRequest):
+    findId: UUID
+    commentId: Optional[UUID] = None
+
+
+class ModerationReportResponse(BaseModel):
+    id: str
+    reporterId: str
+    findId: str
+    commentId: Optional[str]
+    reason: str
+    status: Literal["open", "resolved"]
+    createdAt: datetime
+    title: Optional[str]
+    description: Optional[str]
+    findAuthor: str
+    latitude: float
+    longitude: float
+    commentText: Optional[str]
+    commentAuthor: Optional[str]
+    hidden: bool
+    images: List[RecordImageRef] = Field(default_factory=list)
+
+
+class ModerationAuditResponse(BaseModel):
+    id: str
+    adminId: str
+    action: Literal["hide", "restore", "resolve_report"]
+    findId: Optional[str]
+    commentId: Optional[str]
+    reportId: Optional[str]
+    reason: str
+    createdAt: datetime
 
 
 class MessageStartRequest(BaseModel):
@@ -739,6 +791,91 @@ def _normalize_search_query(value: Optional[str]) -> Optional[str]:
 
 
 # ============ ROUTES ============
+
+async def _require_moderation_admin(
+    current_user: AuthUser = Depends(get_current_user),
+) -> AuthUser:
+    if settings.data_source_mode != "db":
+        raise HTTPException(status_code=501, detail="Moderation requires db mode")
+    if not await user_has_role(current_user.user_id, "admin"):
+        raise HTTPException(status_code=403, detail="admin_required")
+    return current_user
+
+
+@app.post("/api/reports", status_code=status.HTTP_201_CREATED)
+async def report_content(
+    request: CreateModerationReportRequest,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    if settings.data_source_mode != "db":
+        raise HTTPException(status_code=501, detail="Reports require db mode")
+    try:
+        created = await create_moderation_report(
+            current_user.user_id, str(request.findId),
+            str(request.commentId) if request.commentId else None,
+            request.reason,
+        )
+    except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "23505":
+            raise HTTPException(status_code=409, detail="report_already_open") from exc
+        raise
+    if not created:
+        raise HTTPException(status_code=404, detail="Content not found")
+    return {"created": True}
+
+
+@app.get("/api/admin/reports", response_model=List[ModerationReportResponse])
+async def get_moderation_reports(
+    status_filter: Literal["open", "resolved"] = Query("open", alias="status"),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    current_user: AuthUser = Depends(_require_moderation_admin),
+):
+    return await list_moderation_reports(status_filter, limit, offset)
+
+
+@app.post("/api/admin/content/{kind}/{content_id}/{action}", status_code=204)
+async def moderate_find_or_comment(
+    kind: Literal["find", "comment"],
+    content_id: UUID,
+    action: Literal["hide", "restore"],
+    request: ModerationReasonRequest,
+    current_user: AuthUser = Depends(_require_moderation_admin),
+):
+    try:
+        changed = await moderate_content(
+            current_user.user_id, kind, str(content_id), action, request.reason,
+        )
+    except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "23505":
+            raise HTTPException(status_code=409, detail="moderation_conflict") from exc
+        raise
+    if not changed:
+        raise HTTPException(status_code=404, detail="Content not found or action unavailable")
+    return Response(status_code=204)
+
+
+@app.post("/api/admin/reports/{report_id}/resolve", status_code=204)
+async def resolve_report(
+    report_id: UUID,
+    request: ModerationReasonRequest,
+    current_user: AuthUser = Depends(_require_moderation_admin),
+):
+    if not await resolve_moderation_report(
+        current_user.user_id, str(report_id), request.reason,
+    ):
+        raise HTTPException(status_code=404, detail="Open report not found")
+    return Response(status_code=204)
+
+
+@app.get("/api/admin/audit", response_model=List[ModerationAuditResponse])
+async def get_moderation_audit(
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    current_user: AuthUser = Depends(_require_moderation_admin),
+):
+    return await list_moderation_audit(limit, offset)
+
 
 @app.get("/api/auth/me", response_model=AuthMeResponse)
 async def auth_me(current_user: AuthUser = Depends(get_current_user)):

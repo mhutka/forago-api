@@ -1,7 +1,7 @@
 # ForaGo DB Datamodel (Current State)
 
 this document describes the current, implemented PostgreSQL datamodel based on
-migrations 001-028, including the single-dataset schema from
+migrations 001-029, including the single-dataset schema from
 `027_remove_app_variants.sql`.
 
 ## 1) Entity Relationship Overview
@@ -110,6 +110,17 @@ Columns:
 Keys and indexes:
 - PRIMARY KEY (find_id, user_id), enforcing one Like per user and find
 - idx_find_likes_user_id on (user_id)
+
+### moderation_reports, moderation_hidden_content, moderation_audit
+- Reports identify the reporter, find, optional comment, reason, status and
+  resolution metadata. A reporter may have only one open report per target.
+- Active moderator hides are tracked independently from normal user deletion.
+  Hiding sets the existing `deleted` flag so ordinary public, private, group
+  and share queries exclude the content; only moderator-hidden content can
+  be restored through moderation.
+- Every hide, restore and report resolution records the admin, action, reason
+  and timestamp transactionally in `moderation_audit`.
+- Image URLs remain public and existing direct URLs are not revoked by hiding.
 
 ## 3) Relationship Cardinality
 
